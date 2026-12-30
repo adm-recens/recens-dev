@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "slug": "sampleapp",
+  "runtime": {
+    "dockerfile": "Containerfile",
+    "target": "runtime",
+    "port": 3000,
+    "health": "/health",
+    "user": "1000:1000",
+    "memory": "256m",
+    "cpus": "0.5",
+    "uploads": false
+  },
+  "lan": {
+    "enabled": true
+  },
+  "database": {
+    "required": true,
+    "migrate": ["node", "db/migrate.js"],
+    "seed": ["node", "db/seed.js"],
+    "smoke": ["node", "db/smoke.js"],
+    "schema_revision": "1"
+  }
+}

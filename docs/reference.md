@@ -1,0 +1,496 @@
+# recens-dev reference
+
+This is the exact reference for the implemented CLI, descriptor, state files,
+labels, and pinned images. For the walkthrough see [user-guide.md](user-guide.md).
+
+## Command line
+
+```text
+recens [common options] <command> [command options]
+```
+
+Common options are accepted on commands and before the command:
+
+| Option | Meaning |
+|---|---|
+| `--config PATH` | Config file (default `$XDG_CONFIG_HOME/recens-dev/config.json`). |
+| `--state PATH` | State directory (default `$XDG_STATE_HOME/recens-dev`). |
+| `--projects-root PATH` | Host path of the projects root. |
+| `--lan-address IPv4` | Explicit host LAN address. |
+| `--yes` | Confirm destructive operations where required. |
+| `--version` | Print the version (root command). |
+| `-h`, `--help` | Help for the root command or a subcommand. |
+
+Exit status is `0` on success, non-zero on failure, and `130` on interrupt.
+Errors are written to stderr.
+
+### `up`
+
+```text
+recens up [--reprobe] [common options]
+```
+
+Ensures the core installation is ready:
+
+- creates/loads config and state, generates missing secrets once;
+- validates rootless Podman, LAN address, and pinned images;
+- pulls `python`, `postgres`, and `nginx` images if missing;
+- builds/loads the pinned devbox image (host only);
+- creates the devbox and edge networks, PostgreSQL volume/container, and devbox;
+- probes the network and records `direct` or `ingress`;
+- ensures registered apps with a current iteration have their testbox/ingress;
+- re-probes when `--reprobe` is set, or when the Podman server version or LAN
+  address differs from the recorded capability;
+- recreates running apps when the capability/mode/LAN changes;
+- inside the devbox, skips creating the devbox itself.
+
+Requires a non-loopback IPv4 LAN address. If auto-detection is ambiguous, pass
+`--lan-address`; the value is saved to config.
+
+### `status`
+
+```text
+recens status [common options]
+```
+
+Prints installation ID, recorded ingress mode, configured LAN address, devbox
+and PostgreSQL running state, and each app's current iteration, container
+state (`running`, `stopped`, `not-deployed`, or `pending-recovery`), URL, and
+LAN flag. Inside the devbox, deployed apps also include
+`devbox_url=http://host.containers.internal:<port>` for Chromium/MCP access from
+the container. It does not make HTTP health requests and does not modify state.
+
+### `doctor`
+
+```text
+recens doctor [common options]
+```
+
+Read-only checks: config, LAN address, Podman binary/rootless/server version,
+secrets and state permissions, capability, required images, devbox image and
+container mounts, PostgreSQL container, core networks, per-app project path and
+descriptor, current image, testbox containers/mounts, pending recovery, and a
+firewall rule hint. Exit status is non-zero if any check fails.
+
+### `app`
+
+```text
+recens app add PATH
+recens app remove SLUG [--purge]
+recens app list
+```
+
+- `add`: reads `PATH/recens.json`, validates it, allocates/validates the host
+  port, records the app, and generates app secrets. The path must be inside the
+  projects root. Requires `up` to have run so the probe image is present for
+  host port checks. It does not create the database yet; that happens on first
+  deploy (or `work`/`db snapshot`).
+- `remove`: stops/removes testbox/ingress, disconnects PostgreSQL and removes
+  the app network, removes recorded app iteration images, and removes the app
+  registration. Preserves databases and uploads volume by default. `--purge`
+  also drops dev/test databases and removes the uploads volume; it requires
+  `--yes`.
+- `list`: prints slug, host port, LAN flag, and current iteration.
+
+### `build`
+
+```text
+recens build SLUG
+```
+
+Reads the project's current `recens.json`, builds the `runtime` target from the
+runtime context/dockerfile, tags `recens-<slug>:<iteration>`, labels the image
+with installation/app/iteration, and records the iteration. Uses Podman build
+cache. Does not change the current iteration.
+
+### `deploy` and `test`
+
+```text
+recens deploy SLUG [--iteration ID] [--fresh-db] [--no-smoke]
+recens test SLUG [--iteration ID] [--no-smoke]
+```
+
+- `deploy` selects the named iteration or the newest built one.
+- `test` is equivalent to deploy with a fresh test database.
+- `--iteration` must name a recorded build.
+- `--fresh-db` resets the test database (drop/create owned by the test role)
+  and runs seed; otherwise retained test data is kept. Migrations run in both
+  paths when configured.
+- `--no-smoke` skips the descriptor's `database.smoke` command.
+- A deploy snapshots the test database if a current iteration exists, stops the
+  active testbox/ingress, runs migrations, starts the new testbox/ingress, checks
+  health (app network, ingress edge if used, host loopback), runs smoke, and
+  updates current/previous on success.
+- On failure it stops the failed testbox, restores the snapshot if taken, and
+  restarts the previous iteration. A first deployment has no previous to
+  restart.
+- Interrupted operations are recorded as `pending`; `up`, `deploy`, and
+  `rollback` recover them.
+
+### `rollback`
+
+```text
+recens rollback SLUG [--iteration ID]
+```
+
+Targets the previous iteration by default, or the named retained iteration.
+Takes a safety snapshot of current test data. If current and target
+`schema_revision` differ, requires `snapshots/<slug>-pre-<current>.dump` and
+restores it; otherwise keeps the database. Starts the target (with ingress if
+needed), checks health/smoke, and swaps current/previous on success. Failure
+restores the safety snapshot and current iteration.
+
+### `db`
+
+```text
+recens db reset SLUG --yes
+recens db snapshot SLUG [FILE]
+recens db restore SLUG FILE --yes
+```
+
+- `reset`: stops the active testbox, drops/recreates the test database, runs
+  migrate and seed from the current (or newest built) iteration, and restarts
+  the current testbox. Requires `--yes`.
+- `snapshot`: writes a compressed `pg_dump` to `FILE` or
+  `state/snapshots/<slug>-manual-<epoch>.dump` (mode `0600`). Safe while running.
+- `restore`: stops the active testbox, restores `FILE`, and restarts the current
+  testbox. Requires `--yes`.
+- Snapshot files for an app are pruned to the newest six when a deploy or
+  rollback succeeds. Copy important snapshots elsewhere.
+
+### `logs`
+
+```text
+recens logs SLUG [--ingress] [--no-follow]
+```
+
+Follows (default) or prints the testbox log; `--ingress` selects the ingress
+container. Uses the recorded container ID.
+
+### `prune`
+
+```text
+recens prune [--yes]
+```
+
+Without `--yes`, prints candidates only. With `--yes`, keeps the current
+iteration plus the two newest other recorded iterations per app and removes
+older images only if they carry this installation/app's labels and Podman can
+remove them (not referenced by a container). Removed iteration records are
+removed from the manifest. Never removes base images, volumes, networks, other
+apps' images, or snapshots.
+
+### `remove`
+
+```text
+recens remove [--purge --yes]
+```
+
+Must run on the host (refused inside the devbox).
+
+- No `--purge`: stops/removes all testboxes/ingresses, devbox, and PostgreSQL;
+  removes app/core networks and clears container/network records. Preserves
+  volumes, images, app registrations, current iterations, snapshots, config,
+  and secrets. `up` recreates containers against existing data.
+- `--purge --yes`: additionally removes recorded volumes (PostgreSQL data,
+  devbox home, app uploads), harness-owned images (iteration images and devbox
+  image), snapshot/generated files, the manifest, and secrets. Leaves config and
+  pinned base images. Never touches unrelated resources.
+
+### `work`
+
+```text
+recens work SLUG
+```
+
+From the host: executes opencode inside the devbox with `DATABASE_URL` set to
+the app's development database and workdir `/projects/<app path>`. From inside
+the devbox: sets the same environment and runs opencode in the project
+directory. Requires the devbox to be running.
+
+### `version`
+
+Prints `recens-dev <version>`.
+
+## Project descriptor: `recens.json`
+
+The descriptor lives at the project root. All runtime context and Dockerfile
+paths must resolve inside the project directory.
+
+```json
+{
+  "schema": 1,
+  "slug": "myapp",
+  "runtime": {
+    "dockerfile": "Containerfile",
+    "context": ".",
+    "target": "runtime",
+    "port": 3000,
+    "health": "/health",
+    "user": "1000:1000",
+    "memory": "512m",
+    "cpus": "1.0",
+    "uploads": false,
+    "env": {"KEY": "value"}
+  },
+  "lan": {"enabled": false, "port": 18081},
+  "database": {
+    "required": true,
+    "migrate": ["node", "db/migrate.js"],
+    "seed": ["node", "db/seed.js"],
+    "smoke": ["node", "db/smoke.js"],
+    "schema_revision": "1"
+  }
+}
+```
+
+| Field | Default | Notes |
+|---|---|---|
+| `schema` | `1` | Must be `1`. |
+| `slug` | required | `[a-z0-9][a-z0-9-]{0,31}`; immutable identity. |
+| `runtime.dockerfile` | `Containerfile` | Relative to project root. |
+| `runtime.context` | `.` | Relative to project root; inside project. |
+| `runtime.target` | `runtime` | Build target used by `build`. |
+| `runtime.port` | `3000` | Container-side listen port (1-65535). |
+| `runtime.health` | `/health` | Must start with `/`. |
+| `runtime.user` | `1000:1000` | User or `uid:gid`; root is rejected. |
+| `runtime.memory` | `512m` | Passed to Podman `--memory`. |
+| `runtime.cpus` | `1.0` | Passed to Podman `--cpus`. |
+| `runtime.uploads` | `false` | Mounts a named volume at `/data/uploads`. |
+| `runtime.env` | `{}` | String map of non-secret testbox env vars. |
+| `lan.enabled` | `false` | Explicit LAN exposure. |
+| `lan.port` | auto | Optional stable host port (1024-65535); auto from `port_range` if absent. |
+| `database.required` | `false` | Accepted/validated; the harness currently provisions and injects dev/test databases for every registered app. |
+| `database.migrate` | none | Non-empty argv list; run in a one-off runtime container with entrypoint override and test DB env. |
+| `database.seed` | none | Same; run only on fresh/test DB paths. |
+| `database.smoke` | none | Run inside the running testbox after health checks. |
+| `database.schema_revision` | none | String recorded per iteration; used by rollback compatibility. |
+
+The runtime image must contain whatever the migrate/seed/smoke commands need;
+the harness does not mount source into those containers.
+
+## Apps, iterations, and state
+
+### Manifest (`manifest.json`)
+
+Schema `1`:
+
+```json
+{
+  "schema": 1,
+  "installation_id": "<uuid>",
+  "created_at": "UTC ISO time",
+  "capability": {
+    "mode": "direct|ingress|unknown",
+    "detail": "...",
+    "podman_server": "...",
+    "probed_at": "UTC ISO time",
+    "lan_address": "192.168.1.50"
+  },
+  "core": {
+    "networks": {"devbox": {"id": "...", "name": "..."}, "edge": {...}},
+    "containers": {"devbox": {...}, "postgres": {...}},
+    "volumes": {"pgdata": {...}, "devbox_home": {...}},
+    "images": {"devbox": {"id": "...", "name": "recens-devbox-<inst8>:<hash>"}}
+  },
+  "apps": {
+    "myapp": {
+      "slug": "myapp",
+      "path": "relative/path/under/projects-root",
+      "port": 18081,
+      "lan_enabled": true,
+      "descriptor": {"schema": 1, "slug": "myapp", "...": "snapshot"},
+      "db": {
+        "dev_name": "recens_myapp_dev",
+        "dev_role": "recens_myapp_dev",
+        "test_name": "recens_myapp_test",
+        "test_role": "recens_myapp_test"
+      },
+      "current_iteration": "20261230T120000Z-abcdef",
+      "previous_iteration": "... or null",
+      "iterations": {
+        "20261230T120000Z-abcdef": {
+          "id": "...",
+          "image_id": "sha256:...",
+          "image_tag": "recens-myapp:...",
+          "git_revision": "... or null",
+          "dirty": true,
+          "schema_revision": "1",
+          "created_at": "...",
+          "status": "built|deployed",
+          "deployed_at": "...",
+          "descriptor": {}
+        }
+      },
+      "resources": {
+        "network": {"id": "...", "name": "..."},
+        "testbox": {"id": "...", "name": "..."},
+        "ingress": {"id": "...", "name": "..."},
+        "uploads": {"id": "...", "name": "..."}
+      },
+      "pending": null
+    }
+  }
+}
+```
+
+`pending` is non-null during a deploy/rollback and records the safety snapshot,
+source and target iteration, and restore snapshot. Do not edit the manifest by
+hand.
+
+### Secrets (`secrets.json`)
+
+Schema `1`, mode `0600`:
+
+```json
+{
+  "schema": 1,
+  "installation_id": "<same uuid>",
+  "postgres_password": "<generated hex>",
+  "apps": {
+    "myapp": {
+      "dev_password": "<generated hex>",
+      "test_password": "<generated hex>"
+    }
+  }
+}
+```
+
+Generated once. If the manifest exists but secrets are missing, commands refuse
+instead of regenerating passwords. Back up/restore the file.
+
+### Config (`config.json`)
+
+```json
+{
+  "schema": 1,
+  "projects_root": "/home/you/Projects",
+  "lan_address": "192.168.1.50",
+  "port_range": [18000, 18999]
+}
+```
+
+Paths are host paths. Inside the devbox, `/projects` is the mounted projects
+root and the host projects root is available as `RECENS_PROJECTS_ROOT`.
+
+### Default paths
+
+| Item | Default |
+|---|---|
+| Config | `$XDG_CONFIG_HOME/recens-dev/config.json` or `~/.config/recens-dev/config.json` |
+| State | `$XDG_STATE_HOME/recens-dev` or `~/.local/state/recens-dev` |
+| Projects root | `~/Projects` |
+| Postgres data | state volume `recens-<inst8>-pgdata` |
+| Devbox home | state volume `recens-<inst8>-devbox-home` |
+| Snapshots | `<state>/snapshots/` |
+| Generated configs | `<state>/generated/` |
+
+Names use the first eight hex characters of the installation UUID:
+`recens-<inst8>-devbox`, `recens-<inst8>-postgres`,
+`recens-<inst8>-<slug>-testbox`, `recens-<inst8>-<slug>-ingress`,
+`recens-<inst8>-<slug>-net`, `recens-<inst8>-devbox-net`,
+`recens-<inst8>-edge-net`.
+
+Ownership labels:
+
+| Label | Meaning |
+|---|---|
+| `io.recens-dev.installation` | Installation UUID. |
+| `io.recens-dev.app` | Application slug, where applicable. |
+| `io.recens-dev.kind` | Resource kind (`devbox`, `postgres`, `testbox`, `ingress`, `network`, `image`, etc.). |
+| `io.recens-dev.iteration` | Iteration ID on images/testboxes. |
+
+## Environment variables
+
+| Variable | Used by |
+|---|---|
+| `RECENS_CONFIG` | Default config file override. |
+| `RECENS_STATE` | Default state directory override. |
+| `RECENS_PROJECTS_ROOT` | Host projects root override. |
+| `RECENS_LAN_ADDRESS` | LAN address override. |
+| `RECENS_CLIENT_PROJECTS_ROOT` | Client-side projects root (set to `/projects` inside the devbox). |
+| `RECENS_IN_DEVBOX` | Set to `1` by `up` when creating the devbox. |
+| `RECENS_HOST_SOCKET` | Host-rootless socket path to mount (internal/nested-host use). |
+| `RECENS_PODMAN` | Explicit Podman/podman-remote client binary. |
+| `CONTAINER_HOST` | Standard Podman remote socket URI. |
+| `OPENROUTER_API_KEY`, `MOONSHOT_API_KEY`, `GEMINI_API_KEY` | Read at devbox creation and passed into the devbox container if present. |
+
+## Pinned images and versions
+
+The image references live in `recens_dev/images.py` and are pinned by digest
+where base images are used. Version tags are also included for readability.
+
+| Purpose | Reference |
+|---|---|
+| Probe / host checks | `python:3.12-alpine` (digest pinned) |
+| PostgreSQL | `postgres:17-alpine` (digest pinned) |
+| Ingress | `nginx:1.27-alpine` (digest pinned) |
+| Devbox base | `node:22-bookworm-slim` (digest pinned) |
+| Sample app base | `node:22-alpine` (digest pinned) |
+| Devbox podman client | static `podman-remote` v5.8.2, checksum verified |
+| Devbox opencode | `opencode-ai@1.19.6` |
+| Devbox MCPs | lockfile-pinned `chrome-devtools-mcp@1.17.0`, `postgres-mcp@1.0.4`, `@modelcontextprotocol/server-filesystem@2.5.0` |
+| Sample dependency | `pg@8.13.1` |
+
+Devbox skills (`engineering`, `ponytail`, `ui`), superpowers, and plugins are
+vendored under `devbox/assets/` with their license/attribution files.
+
+PostgreSQL major is `17`. The harness reads `PG_VERSION` from an existing data
+volume and refuses to start a different major against it; an upgrade requires
+an explicit dump/restore procedure and a new volume.
+
+## Devbox contents and mounts
+
+Image config: `/opt/opencode/opencode.json`, skills under
+`/opt/opencode/skills`, plugins under `/opt/opencode/plugins`, npm packages
+under `/opt/opencode/node_modules`, CLI under `/opt/recens`, static
+`podman-remote` in `/usr/bin`, Chromium at `/usr/bin/chromium`.
+`/home/devbox/.config/opencode/opencode.json` is seeded from the image and
+persisted in the devbox home volume.
+
+Mounts created by `up`:
+
+| Host source | Container destination | Mode |
+|---|---|---|
+| projects root | `/projects` | rw |
+| state directory | same host path | rw |
+| config directory | same host path | rw |
+| devbox home volume | `/home/devbox` | rw |
+| host rootless Podman socket | `/run/podman/podman.sock` | rw |
+
+The devbox container uses `--userns=keep-id`, host UID/GID, and
+`--security-opt label=disable`; it does not mount the host home directory.
+
+## Testbox and ingress details
+
+Testbox `podman run` properties:
+
+- image by recorded image ID; `--pull=never`;
+- network: app internal network only;
+- `--read-only`, `--tmpfs /tmp:rw,size=64m`;
+- `--user <descriptor user>`, `--cap-drop=ALL`, `--security-opt no-new-privileges`;
+- `--memory`, `--cpus`;
+- optional `uploads` volume at `/data/uploads:U`;
+- env: descriptor `env`, injected `PORT`, injected `DATABASE_URL` (test role);
+- direct mode: `-p 127.0.0.1:<host-port>:<internal-port>` and, if LAN enabled,
+  `-p <lan-ip>:<host-port>:<internal-port>`;
+- ingress mode: no published ports; the nginx container publishes loopback and
+  LAN similarly and proxies fixed paths to the testbox internal port.
+
+Ingress containers use `nginx:1.27-alpine` with generated config at
+`<state>/generated/ingress-<slug>.conf`, `--sysctl net.ipv4.ip_forward=0`, and
+join the app internal network plus the edge network.
+
+## Tests
+
+```bash
+python3 tests/unit.py
+python3 tests/integration.py [--root DIR] [--lan-address IPv4] [--keep]
+```
+
+`tests/integration.py` establishes a temporary installation (a root marker is
+required before it cleans a root), uses real rootless Podman, and removes its
+resources at the end. `--root` must be host-visible when the test is run from a
+container with a host Podman socket. `--keep` leaves the test root for
+inspection. `tests/unit.py` covers descriptor validation, image-major parsing,
+masking, nginx config generation, and labels.

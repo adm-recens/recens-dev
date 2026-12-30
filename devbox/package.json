@@ -1,0 +1,9 @@
+{
+  "name": "recens-devbox",
+  "private": true,
+  "dependencies": {
+    "@modelcontextprotocol/server-filesystem": "2.5.0",
+    "chrome-devtools-mcp": "1.17.0",
+    "postgres-mcp": "1.0.4"
+  }
+}

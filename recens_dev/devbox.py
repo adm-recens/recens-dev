@@ -1,0 +1,235 @@
+from __future__ import annotations
+
+import hashlib
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from . import images
+from .config import Paths
+from .database import dev_db_url, ensure_app_databases, pg_ip
+from .network import ensure_core_networks, ensure_volume
+from .podman import Podman
+from .state import labels, resource_name, set_resource, short_install
+from .util import RecensError, ensure_dir
+
+
+def repo_root() -> Path:
+    return Path(__file__).resolve().parent.parent
+
+
+def repo_hash() -> str:
+    root = repo_root()
+    digest = hashlib.sha256()
+    paths: List[Path] = []
+    entry = root / "recens"
+    if entry.exists():
+        paths.append(entry)
+    for directory in (root / "recens_dev", root / "devbox"):
+        if directory.exists():
+            for path in sorted(directory.rglob("*")):
+                if not path.is_file():
+                    continue
+                if "__pycache__" in path.parts or path.suffix in (".pyc", ".pyo"):
+                    continue
+                paths.append(path)
+    for path in sorted(set(paths)):
+        digest.update(path.relative_to(root).as_posix().encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(path.read_bytes())
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def devbox_image_tag(manifest: Dict[str, Any]) -> str:
+    return f"recens-devbox-{short_install(manifest)}:{repo_hash()[:12]}"
+
+
+def host_socket() -> Path:
+    override = os.environ.get("RECENS_HOST_SOCKET")
+    if override:
+        return Path(override)
+    candidates: List[Path] = []
+    host = os.environ.get("CONTAINER_HOST")
+    if host and host.startswith("unix://"):
+        candidates.append(Path(host[len("unix://"):]))
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    candidates.append(Path(runtime) / "podman" / "podman.sock")
+    candidates.append(Path(f"/run/user/{os.getuid()}/podman/podman.sock"))
+    candidates.append(Path("/run/podman/podman.sock"))
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    raise RecensError(
+        "could not find the host rootless Podman socket; set CONTAINER_HOST or XDG_RUNTIME_DIR"
+    )
+
+
+def ensure_devbox_image(
+    paths: Paths, manifest: Dict[str, Any], podman: Podman
+) -> str:
+    tag = devbox_image_tag(manifest)
+    existing = podman.image_id(tag)
+    if existing:
+        set_resource(manifest, "image", "devbox", existing, tag)
+        return existing
+    if paths.in_devbox:
+        raise RecensError(
+            f"devbox image {tag} is missing and cannot be built from inside the devbox"
+        )
+    root = repo_root()
+    containerfile = root / "devbox" / "Containerfile"
+    if not containerfile.is_file():
+        raise RecensError(f"devbox Containerfile is missing: {containerfile}")
+    uid = os.getuid()
+    gid = os.getgid()
+    image_id = podman.build(
+        context=str(root),
+        dockerfile=str(containerfile),
+        target=None,
+        tag=tag,
+        labels=labels(manifest, "devbox-image"),
+        build_args={
+            "BASE_IMAGE": images.DEVBOX_BASE,
+            "DEVBOX_UID": str(uid),
+            "DEVBOX_GID": str(gid),
+            "PODMAN_REMOTE_VERSION": images.PODMAN_REMOTE_VERSION,
+        },
+        pull="missing",
+    )
+    set_resource(manifest, "image", "devbox", image_id, tag)
+    return image_id
+
+
+def ensure_devbox(
+    paths: Paths,
+    manifest: Dict[str, Any],
+    podman: Podman,
+) -> str:
+    devbox_net, _ = ensure_core_networks(podman, manifest)
+    image_id = ensure_devbox_image(paths, manifest, podman)
+    home_volume = ensure_volume(
+        podman,
+        manifest,
+        key="devbox_home",
+        name=resource_name(manifest, "devbox-home"),
+        label_kind="devbox-home",
+    )
+    name = resource_name(manifest, "devbox")
+    recorded = manifest.get("core", {}).get("containers", {}).get("devbox")
+    if recorded and podman.exists("container", recorded.get("id", "")):
+        item = podman.inspect("container", recorded["id"]) or {}
+        running = podman.container_running(recorded["id"])
+        same_image = str(item.get("Image") or "") == str(image_id)
+        if running and same_image:
+            return str(recorded["id"])
+        if not same_image:
+            podman.rm_container(recorded["id"])
+        elif not running:
+            podman.start_container(recorded["id"])
+            return str(recorded["id"])
+    elif podman.exists("container", name):
+        item = podman.inspect("container", name) or {}
+        item_labels = (item.get("Config") or {}).get("Labels") or {}
+        if item_labels.get("io.recens-dev.installation") != manifest.get("installation_id"):
+            raise RecensError(f"container {name} exists but is not owned by this installation")
+        podman.rm_container(name)
+
+    paths.ensure_config_dir()
+    paths.ensure_state_dirs()
+    ensure_dir(paths.projects_root)
+    socket = host_socket()
+    uid = os.getuid()
+    gid = os.getgid()
+    args = [
+        "run",
+        "-d",
+        "--name",
+        name,
+        "--hostname",
+        "devbox",
+        "--network",
+        devbox_net,
+        "--pull=never",
+        "--userns=keep-id",
+        "--user",
+        f"{uid}:{gid}",
+        "--security-opt",
+        "label=disable",
+        "--volume",
+        f"{paths.projects_root}:/projects",
+        "--volume",
+        f"{home_volume}:/home/devbox",
+        "--volume",
+        f"{paths.state_dir}:{paths.state_dir}",
+        "--volume",
+        f"{paths.config_dir}:{paths.config_dir}",
+        "--volume",
+        f"{socket}:/run/podman/podman.sock",
+        "--env",
+        "HOME=/home/devbox",
+        "--env",
+        f"RECENS_CONFIG={paths.config_file}",
+        "--env",
+        f"RECENS_STATE={paths.state_dir}",
+        "--env",
+        f"RECENS_PROJECTS_ROOT={paths.projects_root}",
+        "--env",
+        "RECENS_CLIENT_PROJECTS_ROOT=/projects",
+        "--env",
+        "RECENS_IN_DEVBOX=1",
+        "--env",
+        "CONTAINER_HOST=unix:///run/podman/podman.sock",
+    ]
+    for key in ("OPENROUTER_API_KEY", "MOONSHOT_API_KEY", "GEMINI_API_KEY"):
+        value = os.environ.get(key)
+        if value:
+            args.extend(["--env", f"{key}={value}"])
+    for key, value in labels(manifest, "devbox").items():
+        args.extend(["--label", f"{key}={value}"])
+    args.append(image_id)
+    podman.run(args, timeout=120)
+    item = podman.inspect("container", name) or {}
+    container_id = str(item.get("Id") or name)
+    set_resource(manifest, "container", "devbox", container_id, name)
+    return container_id
+
+
+def work(
+    paths: Paths,
+    manifest: Dict[str, Any],
+    secrets: Dict[str, Any],
+    podman: Podman,
+    slug: str,
+) -> int:
+    app = manifest.get("apps", {}).get(slug)
+    if app is None:
+        raise RecensError(f"unknown application: {slug}")
+    container = manifest.get("core", {}).get("containers", {}).get("devbox", {}).get("id")
+    if not container or not podman.exists("container", container):
+        raise RecensError("devbox is not running; run 'recens up'")
+    if not podman.container_running(container):
+        raise RecensError("devbox is stopped; run 'recens up'")
+    ensure_app_databases(paths, manifest, secrets, app, podman)
+    dev_net = resource_name(manifest, "devbox-net")
+    host = pg_ip(podman, manifest, dev_net)
+    url = dev_db_url(app, secrets, host)
+    project = paths.client_projects_root / app["path"] if paths.in_devbox else paths.projects_root / app["path"]
+    if paths.in_devbox:
+        env = dict(os.environ)
+        env["DATABASE_URL"] = url
+        return subprocess.run(["opencode"], cwd=str(project), env=env).returncode
+    args = [
+        "exec",
+        "-it",
+        "--env",
+        f"DATABASE_URL={url}",
+        "--workdir",
+        f"/projects/{app['path']}" if app["path"] else "/projects",
+        container,
+        "opencode",
+    ]
+    proc = podman.run(args, capture=False)
+    return proc.returncode

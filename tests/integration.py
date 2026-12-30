@@ -1,0 +1,324 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from recens_dev import images
+from recens_dev.ingress import host_default_gateway, probe_egress
+from recens_dev.network import host_http_ok, host_python_json
+from recens_dev.podman import Podman
+from recens_dev.state import resource_name
+
+MARKER = ".recens-integration-test"
+
+
+class Integration:
+    def __init__(self, root: Path, lan: Optional[str], keep: bool) -> None:
+        self.root = root
+        self.lan = lan
+        self.keep = keep
+        self.projects = root / "projects"
+        self.state = root / "state"
+        self.config = root / "config.json"
+        self.env = os.environ.copy()
+        self.env.update(
+            {
+                "RECENS_CONFIG": str(self.config),
+                "RECENS_STATE": str(self.state),
+                "RECENS_PROJECTS_ROOT": str(self.projects),
+            }
+        )
+        if lan:
+            self.env["RECENS_LAN_ADDRESS"] = lan
+        self.env.pop("RECENS_IN_DEVBOX", None)
+        self.podman = Podman()
+        self.unrelated: Optional[str] = None
+
+    def cli(self, args: List[str], *, check: bool = True) -> subprocess.CompletedProcess:
+        cmd = [sys.executable, str(ROOT / "recens"), *args]
+        proc = subprocess.run(
+            cmd,
+            cwd=str(ROOT),
+            env=self.env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        if check and proc.returncode != 0:
+            raise AssertionError(
+                f"command failed ({proc.returncode}): {' '.join(args)}\n"
+                f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+            )
+        return proc
+
+    def manifest(self) -> Dict[str, Any]:
+        return json.loads((self.state / "manifest.json").read_text(encoding="utf-8"))
+
+    def secrets(self) -> Dict[str, Any]:
+        return json.loads((self.state / "secrets.json").read_text(encoding="utf-8"))
+
+    def http_json(self, url: str) -> Any:
+        code = (
+            "import json,urllib.request\n"
+            f"print(urllib.request.urlopen({url!r}, timeout=4).read().decode())\n"
+        )
+        return host_python_json(self.podman, code, timeout=20)
+
+    def assert_health(self, port: int, lan: Optional[str]) -> None:
+        ok, detail = host_http_ok(self.podman, f"http://127.0.0.1:{port}/health")
+        assert ok, f"loopback health failed: {detail}"
+        if lan:
+            ok, detail = host_http_ok(self.podman, f"http://{lan}:{port}/health")
+            assert ok, f"LAN health failed: {detail}"
+
+    def prepare(self) -> None:
+        if self.root.exists():
+            if not (self.root / MARKER).exists():
+                raise SystemExit(f"refusing to remove non-test directory: {self.root}")
+            shutil.rmtree(self.root)
+        self.root.mkdir(parents=True)
+        (self.root / MARKER).write_text("recens integration test\n", encoding="utf-8")
+        self.projects.mkdir()
+        shutil.copytree(
+            ROOT / "examples" / "sampleapp",
+            self.projects / "sampleapp",
+            ignore=shutil.ignore_patterns("node_modules"),
+        )
+        config = {
+            "schema": 1,
+            "projects_root": str(self.projects),
+            "lan_address": self.lan,
+            "port_range": [19100, 19199],
+        }
+        self.config.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+        if self.lan:
+            self.env["RECENS_LAN_ADDRESS"] = self.lan
+
+    def run(self) -> None:
+        self.prepare()
+        self.cli(["up"])
+        manifest = self.manifest()
+        lan = manifest["capability"].get("lan_address")
+        assert lan, "capability probe did not record a LAN address"
+        assert manifest["core"]["containers"].get("devbox"), "devbox not created"
+        devbox_id = manifest["core"]["containers"]["devbox"]["id"]
+        assert self.podman.container_running(devbox_id), "devbox is not running"
+
+        # Unrelated resource that must survive every harness operation.
+        self.unrelated = f"recens-it-unrelated-{os.getpid()}"
+        self.podman.run(
+            [
+                "run",
+                "-d",
+                "--name",
+                self.unrelated,
+                "--pull=never",
+                images.PYTHON,
+                "python3",
+                "-c",
+                "import time; time.sleep(600)",
+            ]
+        )
+
+        for slug in ("sampleapp", "sampleapp2"):
+            project = self.projects / slug
+            if slug != "sampleapp":
+                shutil.copytree(
+                    ROOT / "examples" / "sampleapp",
+                    project,
+                    ignore=shutil.ignore_patterns("node_modules"),
+                )
+                descriptor = json.loads((project / "recens.json").read_text())
+                descriptor["slug"] = slug
+                (project / "recens.json").write_text(json.dumps(descriptor, indent=2) + "\n")
+            self.cli(["app", "add", str(project)])
+            self.cli(["build", slug])
+            self.cli(["test", slug])
+
+        manifest = self.manifest()
+        app1 = manifest["apps"]["sampleapp"]
+        app2 = manifest["apps"]["sampleapp2"]
+        port1, port2 = app1["port"], app2["port"]
+        self.assert_health(port1, lan)
+        self.assert_health(port2, lan)
+        items = self.http_json(f"http://{lan}:{port1}/items")
+        assert items["items"] and items["items"][0]["name"] == "seed", items
+
+        # Testbox isolation: no source/socket, read-only, non-root.
+        testbox = self.podman.inspect("container", app1["resources"]["testbox"]["id"]) or {}
+        mounts = {str(m.get("Destination")) for m in (testbox.get("Mounts") or []) if isinstance(m, dict)}
+        assert "/projects" not in mounts and "/run/podman/podman.sock" not in mounts, mounts
+        host_config = testbox.get("HostConfig") or {}
+        assert host_config.get("ReadonlyRootfs") is True, "testbox rootfs is writable"
+        assert str((testbox.get("Config") or {}).get("User", "")).startswith("1000"), "testbox is not non-root"
+
+        # Network-level negative checks from the app's own internal network.
+        devbox_ip = self.podman.container_ip(devbox_id, resource_name(manifest, "devbox-net"))
+        app1_net = app1["resources"]["network"]["name"]
+        app2_net = app2["resources"]["network"]["name"]
+        tb1_ip = self.podman.container_ip(app1["resources"]["testbox"]["id"], app1_net)
+        tb2_ip = self.podman.container_ip(app2["resources"]["testbox"]["id"], app2_net)
+        pg_id = manifest["core"]["containers"]["postgres"]["id"]
+        pg1_ip = self.podman.container_ip(pg_id, app1_net)
+        pg2_ip = self.podman.container_ip(pg_id, app2_net)
+        targets = {
+            "internet": "1.1.1.1:443",
+            "host_lan": f"{lan}:{port1}",
+            "devbox": f"{devbox_ip}:22",
+            "other_testbox": f"{tb2_ip}:3000",
+            "other_pg": f"{pg2_ip}:5432",
+        }
+        gw = host_default_gateway(self.podman)
+        if gw:
+            targets["gateway"] = f"{gw}:80"
+        egress = probe_egress(self.podman, app1_net, targets, timeout=1.5)
+        escaped = [name for name, value in egress.items() if value.get("connected")]
+        assert not escaped, f"testbox egress escaped: {escaped} ({egress})"
+        egress2 = probe_egress(self.podman, app2_net, {"other_testbox": f"{tb1_ip}:3000"}, timeout=1.5)
+        assert not egress2["other_testbox"]["connected"], "application networks are not isolated"
+
+        # PostgreSQL is not host-published.
+        ports = self.podman.run(["port", pg_id], check=False).stdout.decode().strip()
+        assert not ports, f"PostgreSQL has host-published ports: {ports}"
+
+        # Test database works for its test role; development database is not reachable.
+        secrets = self.secrets()["apps"]["sampleapp"]
+        db = app1["db"]
+        ok = self.podman.run_oneshot(
+            images.POSTGRES,
+            network=app1_net,
+            env={"PGPASSWORD": secrets["test_password"]},
+            argv=["psql", "-h", str(pg1_ip), "-U", db["test_role"], "-d", db["test_name"], "-Atq", "-c", "select 1"],
+        )
+        assert ok.returncode == 0, "test role cannot reach its test database"
+        denied = self.podman.run_oneshot(
+            images.POSTGRES,
+            network=app1_net,
+            env={"PGPASSWORD": secrets["test_password"]},
+            argv=["psql", "-h", str(pg1_ip), "-U", db["test_role"], "-d", db["dev_name"], "-Atq", "-c", "select 1"],
+        )
+        assert denied.returncode != 0, "test role can reach the development database"
+        other = self.podman.run_oneshot(
+            images.POSTGRES,
+            network=app1_net,
+            env={"PGPASSWORD": secrets["test_password"]},
+            argv=["psql", "-h", str(pg1_ip), "-U", db["test_role"], "-d", app2["db"]["test_name"], "-Atq", "-c", "select 1"],
+        )
+        assert other.returncode != 0, "test role can reach another application's database"
+
+        # Failed deployment restores the previous image and the test-data snapshot.
+        project = self.projects / "sampleapp"
+        backups = {
+            name: (project / name).read_bytes()
+            for name in ("server.js", "db/migrate.js", "recens.json")
+        }
+        try:
+            migrate = (project / "db/migrate.js").read_text()
+            migrate = migrate.replace(
+                "'CREATE TABLE IF NOT EXISTS items (id SERIAL PRIMARY KEY, name TEXT NOT NULL)'\n  );",
+                "'CREATE TABLE IF NOT EXISTS items (id SERIAL PRIMARY KEY, name TEXT NOT NULL)'\n  );\n  await client.query('DELETE FROM items');",
+            )
+            (project / "db/migrate.js").write_text(migrate)
+            server = (project / "server.js").read_text()
+            server = server.replace("await pool.query('SELECT 1');", "throw new Error('forced health failure');")
+            (project / "server.js").write_text(server)
+            desc = json.loads((project / "recens.json").read_text())
+            desc["database"]["schema_revision"] = "2"
+            (project / "recens.json").write_text(json.dumps(desc, indent=2) + "\n")
+            self.cli(["build", "sampleapp"])
+            failed = self.cli(["deploy", "sampleapp"], check=False)
+            assert failed.returncode != 0, "forced failing deployment unexpectedly succeeded"
+        finally:
+            for name, data in backups.items():
+                (project / name).write_bytes(data)
+        after = self.manifest()["apps"]["sampleapp"]
+        assert after["current_iteration"] == app1["current_iteration"], "current iteration changed after failed deploy"
+        self.assert_health(port1, lan)
+        items = self.http_json(f"http://{lan}:{port1}/items")
+        assert items["items"] and items["items"][0]["name"] == "seed", "test data was not restored"
+
+        # Build a few iterations, then prune only old harness-owned images.
+        for _ in range(3):
+            self.cli(["build", "sampleapp"])
+        before = self.manifest()
+        old_images = [
+            (iteration, record["image_id"])
+            for iteration, record in before["apps"]["sampleapp"]["iterations"].items()
+            if iteration != before["apps"]["sampleapp"]["current_iteration"]
+        ]
+        self.cli(["prune", "--yes"])
+        after = self.manifest()
+        remaining = set(after["apps"]["sampleapp"]["iterations"])
+        assert len(remaining) <= 3, f"prune retained too many iterations: {remaining}"
+        for iteration, image_id in old_images:
+            if iteration not in remaining:
+                assert not self.podman.image_id(image_id), "pruned image still exists"
+        app2_images = [r["image_id"] for r in after["apps"]["sampleapp2"]["iterations"].values()]
+        assert all(self.podman.image_id(i) for i in app2_images), "prune removed another app's image"
+
+        # App removal and scoped installation removal.
+        app2_testbox = after["apps"]["sampleapp2"]["resources"]["testbox"]["id"]
+        app2_net = after["apps"]["sampleapp2"]["resources"]["network"]["id"]
+        self.cli(["app", "remove", "sampleapp2"])
+        assert not self.podman.exists("container", app2_testbox), "app testbox not removed"
+        assert not self.podman.exists("network", app2_net), "app network not removed"
+        self.cli(["remove"])
+        core = self.manifest()["core"]
+        for item in core.get("containers", {}).values():
+            assert not self.podman.exists("container", item["id"]), "core container not removed"
+        assert self.podman.exists("container", self.unrelated), "unrelated container was removed"
+        assert self.podman.exists("volume", resource_name(self.manifest(), "pgdata")), "remove deleted data volume"
+
+        self.cli(["remove", "--purge", "--yes"])
+        assert self.podman.exists("container", self.unrelated), "unrelated container was removed by purge"
+        assert not (self.state / "manifest.json").exists(), "purge left the manifest"
+        assert not self.podman.exists("volume", resource_name(before, "pgdata")), "purge left pgdata"
+        print("integration checks passed")
+        print(json.dumps({"lan": lan, "port": port1, "capability": before["capability"]["mode"]}, indent=2))
+
+    def cleanup(self) -> None:
+        if self.unrelated and self.podman.exists("container", self.unrelated):
+            self.podman.rm_container(self.unrelated)
+        try:
+            if (self.state / "manifest.json").exists():
+                self.cli(["remove", "--purge", "--yes"], check=False)
+        except Exception:  # noqa: BLE001
+            pass
+        if not self.keep and self.root.exists() and (self.root / MARKER).exists():
+            shutil.rmtree(self.root, ignore_errors=True)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="recens-dev real-Podman integration test")
+    parser.add_argument("--root", help="host-visible test root directory (default: temporary)")
+    parser.add_argument("--lan-address", help="explicit LAN IPv4 address")
+    parser.add_argument("--keep", action="store_true", help="keep the test root after the run")
+    args = parser.parse_args()
+    root = Path(args.root).expanduser() if args.root else Path(
+        __import__("tempfile").mkdtemp(prefix="recens-integration-")
+    )
+    lan = args.lan_address or os.environ.get("RECENS_LAN_ADDRESS")
+    test = Integration(root, lan, args.keep)
+    try:
+        test.run()
+        return 0
+    except Exception as exc:  # noqa: BLE001
+        print(f"integration failed: {exc}", file=sys.stderr)
+        raise
+    finally:
+        test.cleanup()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

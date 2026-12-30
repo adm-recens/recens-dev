@@ -1,0 +1,63 @@
+ARG BASE_IMAGE=docker.io/library/node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e
+FROM ${BASE_IMAGE}
+
+ARG DEVBOX_UID=1000
+ARG DEVBOX_GID=1000
+ARG PODMAN_REMOTE_VERSION=v5.8.2
+
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+      ca-certificates curl git gzip python3 tar chromium fonts-liberation; \
+    rm -rf /var/lib/apt/lists/*
+
+# Pinned static Podman remote client used against the host rootless socket.
+RUN set -eux; \
+    arch="$(dpkg --print-architecture)"; \
+    case "$arch" in \
+      amd64) asset=amd64; sha=88f7c21e8399a8f5edd1ef7b5c2e12b29706d0a4f24463f264a0e88d887ebbbf ;; \
+      arm64) asset=arm64; sha=7c93faf3cdfa25f920bfcdc2e7d449a4224dd3e618eff08bf88456d70b471535 ;; \
+      *) echo "unsupported architecture: $arch" >&2; exit 1 ;; \
+    esac; \
+    url="https://github.com/containers/podman/releases/download/${PODMAN_REMOTE_VERSION}/podman-remote-static-linux_${asset}.tar.gz"; \
+    curl -fsSL "$url" -o /tmp/podman-remote.tar.gz; \
+    echo "${sha}  /tmp/podman-remote.tar.gz" | sha256sum -c -; \
+    tar -xzf /tmp/podman-remote.tar.gz -C /tmp; \
+    install -m 0755 "/tmp/bin/podman-remote-static-linux_${asset}" /usr/bin/podman-remote; \
+    rm -rf /tmp/podman-remote.tar.gz /tmp/bin
+
+RUN npm install -g opencode-ai@1.19.6 --no-audit --no-fund \
+    && npm cache clean --force
+
+RUN mkdir -p /opt/opencode
+COPY devbox/package.json devbox/package-lock.json /opt/opencode/
+RUN npm ci --prefix /opt/opencode --no-audit --no-fund --omit=dev
+
+COPY devbox/assets/plugins /opt/opencode/plugins
+COPY devbox/assets/skills /opt/opencode/skills
+COPY devbox/assets/superpowers /opt/opencode/node_modules/superpowers
+COPY devbox/opencode.json /opt/opencode/opencode.json
+COPY devbox/recens-devbox-entrypoint /usr/local/bin/recens-devbox-entrypoint
+RUN chmod 0755 /usr/local/bin/recens-devbox-entrypoint
+
+RUN mkdir -p /opt/recens
+COPY recens /opt/recens/recens
+COPY recens_dev /opt/recens/recens_dev
+RUN chmod 0755 /opt/recens/recens
+
+RUN set -eux; \
+    groupadd -o -g "${DEVBOX_GID}" devbox 2>/dev/null || true; \
+    useradd -o -u "${DEVBOX_UID}" -g "${DEVBOX_GID}" -m -d /home/devbox -s /bin/bash devbox 2>/dev/null || true; \
+    mkdir -p /home/devbox/.config/opencode /home/devbox/.local/share/opencode /home/devbox/.cache /home/devbox/.local/state; \
+    cp /opt/opencode/opencode.json /home/devbox/.config/opencode/opencode.json; \
+    chown -R "${DEVBOX_UID}:${DEVBOX_GID}" /home/devbox
+
+ENV HOME=/home/devbox \
+    PATH="/opt/recens:/opt/opencode/node_modules/.bin:${PATH}" \
+    CHROME_PATH=/usr/bin/chromium \
+    CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS=1
+
+USER devbox
+WORKDIR /projects
+ENTRYPOINT ["/usr/local/bin/recens-devbox-entrypoint"]
+CMD ["sleep", "infinity"]

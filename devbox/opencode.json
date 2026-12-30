@@ -1,0 +1,51 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "openrouter/deepseek/deepseek-v4-pro",
+  "plugins": [
+    "/opt/opencode/plugins/caveman.js",
+    "/opt/opencode/plugins/graphify.js",
+    "/opt/opencode/node_modules/superpowers"
+  ],
+  "skills": [
+    "/opt/opencode/skills/engineering",
+    "/opt/opencode/skills/ponytail",
+    "/opt/opencode/skills/ui",
+    "/opt/opencode/node_modules/superpowers/skills"
+  ],
+  "mcp": {
+    "servers": {
+      "filesystem": {
+        "type": "local",
+        "command": [
+          "node",
+          "/opt/opencode/node_modules/@modelcontextprotocol/server-filesystem/dist/index.js",
+          "/projects"
+        ]
+      },
+      "postgres": {
+        "type": "local",
+        "command": [
+          "node",
+          "/opt/opencode/node_modules/postgres-mcp/dist/index.js"
+        ],
+        "environment": {
+          "DB_MAIN_URL": "{env:DATABASE_URL}"
+        }
+      },
+      "chrome-devtools": {
+        "type": "local",
+        "command": [
+          "node",
+          "/opt/opencode/node_modules/chrome-devtools-mcp/out/Default/gen/src/bin/chrome-devtools-mcp.js",
+          "--executablePath",
+          "/usr/bin/chromium",
+          "--no-usage-statistics",
+          "--headless"
+        ],
+        "environment": {
+          "CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS": "1"
+        }
+      }
+    }
+  }
+}

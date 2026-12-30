@@ -1,0 +1,185 @@
+# recens-dev security model
+
+`recens-dev` is a **single-user development harness**, not a hardened
+multi-tenant platform. This document records the trust boundaries and the
+safety properties the implementation tries to preserve. For design context see
+[PLAN.md](../PLAN.md); for operations see [user-guide.md](user-guide.md).
+
+## Trust boundaries
+
+### Host user and rootless Podman
+
+The harness runs as a normal host user using **rootless Podman**. It does not
+require a root daemon and does not add the user to a privileged group. Any user
+who can run rootless Podman can already manage that user's containers, volumes,
+images, and networks; the harness is scoped to resources recorded in its
+manifest and labelled with its installation ID.
+
+### Devbox
+
+The devbox mounts the host user's rootless Podman socket so opencode can build
+images and deploy iterations. This grants the agent the host user's rootless
+container authority. Treat the devbox, its skills/plugins, and the code it runs
+as trusted development code.
+
+- The devbox mounts the projects root at `/projects`, the harness state/config at
+  their host paths, a devbox home volume, and the Podman socket.
+- It does **not** mount the host home directory.
+- It runs with the host UID/GID using `keep-id` and `--security-opt
+  label=disable`; the socket is mounted without relabelling it.
+- Secrets are not baked into the image or repository. Provider keys may be
+  passed as runtime environment variables from the host at container creation,
+  or entered in the persistent opencode auth volume.
+- The state directory is mounted so the CLI can record iterations and deploy
+  testboxes. It contains generated database passwords; the devbox is trusted
+  with them.
+
+A strict host-driven mode without the socket is not implemented.
+
+### Testbox
+
+The testbox is the untrusted application boundary.
+
+- It receives no source mount and no host socket.
+- It runs as a non-root user declared in `recens.json`, with a read-only rootfs,
+  a writable `/tmp`, `--cap-drop=ALL`, `no-new-privileges`, and memory/CPU
+  limits.
+- It is attached only to its application's internal network. The testbox can
+  reach PostgreSQL on that network and receive traffic through the ingress path,
+  but it must not initiate connections to the internet, other LAN hosts, the
+  devbox, or another application network.
+- `up` probes the host behavior with disposable containers before recording
+  `direct` publication or the ingress fallback. If direct publication lets a
+  container egress, the ingress mode is required; if neither mode satisfies
+  ingress + no-egress, `up` fails rather than publishing an unsafe testbox.
+- In ingress mode the nginx container is a fixed reverse proxy for one
+  application, joins the app internal network and the edge network, and disables
+  IP forwarding in its namespace. It is not a general forward proxy.
+- Application logs, turns, and test data in the testbox are not trusted
+  production data.
+
+## Network exposure
+
+- Host ports are published only on `127.0.0.1` and the explicitly configured
+  LAN IPv4 address. `0.0.0.0` is never used.
+- LAN exposure is explicit per application and defaults to off.
+- Each application has a stable host port, allocated/checked before deployment
+  and reused across iterations so LAN bookmarks remain stable.
+- PostgreSQL is never LAN-published and has no host port.
+- The devbox does not publish ports. Management endpoints are not exposed.
+- HTTP is the development protocol. TLS termination, public DNS, authentication,
+  and a shared production ingress belong to the App Store, not this harness.
+- `status` reports the current LAN URL. If the host's LAN address changes,
+  `up --lan-address` re-probes and recreates running testboxes for the new
+  binding.
+
+## Firewall and host networking
+
+The harness never changes the host firewall. `doctor` detects common firewall
+tools and prints an example native rule; the operator applies it. Open only the
+specific application host ports needed for LAN testing. Do not open PostgreSQL,
+devbox, or management ports and do not disable the firewall.
+
+Examples:
+
+```bash
+# firewalld
+firewall-cmd --permanent --add-port=18081/tcp && firewall-cmd --reload
+
+# ufw
+ufw allow from 192.168.1.0/24 to any port 18081 proto tcp
+```
+
+The network capability probe runs with host-network probe containers to verify
+loopback/LAN bindings and explicit address binding. External device/firewall
+verification is still required on the physical LAN.
+
+SELinux/AppArmor defaults are retained for testboxes and ingress. The devbox uses
+`label=disable` explicitly for the socket/project mounts; this is a deliberate
+trust decision, not a host-wide SELinux change.
+
+## PostgreSQL
+
+- One shared rootless PostgreSQL container, no host-published port.
+- Joins the devbox network and each application's internal network; application
+  networks remain separate.
+- Each application has a development database/role and a test database/role.
+  Roles cannot create databases or roles and are granted access to their own
+  database; public connect is revoked.
+- The testbox receives only the test role's `DATABASE_URL`. The development role
+  is used by the devbox/`recens work`.
+- The PostgreSQL superuser is used by the harness through `podman exec`; its
+  password is generated once and stored in `secrets.json`. Do not publish the
+  database or share the superuser credentials.
+- The PostgreSQL major is recorded and checked against the data volume; a major
+  change is refused rather than pulling a new major implicitly.
+- Backups are the operator's responsibility: use `recens db snapshot` for test
+  data and appropriate `pg_dump`/volume backups for development and long-term
+  retention.
+
+## Secrets
+
+- Secrets live outside Git under the state directory:
+  - `secrets.json` (database passwords, mode `0600`),
+  - generated env/config files under `generated/`,
+  - database snapshots under `snapshots/` (mode `0600`).
+- The state directory is mode `0700`; config/secret files are restricted.
+- Secrets are generated once. If the manifest exists but secrets are missing,
+  commands refuse rather than silently regenerating credentials.
+- Descriptors and project files must not contain secrets. `recens.json` is for
+  non-secret runtime configuration.
+- Application test DB URLs are passed to the testbox as environment variables,
+  visible to the host user and the container. Do not reuse this mechanism for
+  production secrets.
+- Back up `secrets.json` with the state if you need to restore an installation;
+  do not commit it.
+- Provider API keys for opencode are not baked into images. Passing them through
+  the host environment at devbox creation puts them in the container's runtime
+  environment; the auth volume is the persistent alternative.
+
+## Ownership, cleanup, and data safety
+
+- The manifest records installation ID, apps, ports, iterations, database
+  names/roles (not passwords), containers, networks, volumes, images, and the
+  network capability.
+- Harness resources carry ownership labels (`io.recens-dev.installation`,
+  `.app`, `.kind`, `.iteration`).
+- Operations resolve recorded IDs and verify label ownership. There is no
+  name-pattern discovery or prefix cleanup.
+- No host-wide image, volume, or container pruning is performed. `prune` only
+  considers recorded iteration images for the matching installation/app and
+  skips images still referenced by containers.
+- Destructive operations require explicit flags:
+  - `app remove --purge`, `db reset`, `db restore`, and `remove --purge` require
+    `--yes`;
+  - `prune` without `--yes` only previews.
+- Deploy snapshots test data before migration and restores it on failure.
+  Rollback refuses to run an old image against a differently versioned schema
+  without the compatible pre-deploy snapshot.
+- `remove` without `--purge` stops/removes containers and networks but keeps
+  data volumes, images, registrations, snapshots, config, and secrets. `--purge`
+  deletes owned volumes/images/state. Always review before purging.
+- Project source directories are never edited or deleted by the harness. Source
+  history and protection are Git's responsibility.
+
+## Supply chain and updates
+
+- Base images are pinned by digest in `recens_dev/images.py`; the devbox
+  downloads a pinned static `podman-remote` release with SHA-256 verification.
+- opencode and MCP npm packages are pinned by version/lockfile; devbox skills
+  and plugins are vendored under `devbox/assets/` with attribution/license files.
+- No automatic skill updater, no runtime skill/plugin downloads, and no
+  `latest`/`main` image dependencies.
+- Image builds require network access for pinned packages/base layers on first
+  build. Runtime operations do not fetch upstream code.
+- Updates are explicit: change the pinned reference/lockfile, rebuild, and
+  review the generated configuration/state. The harness does not self-update.
+
+## Out of scope
+
+- Multi-user/multi-tenant isolation on one host.
+- Production authentication, authorization, TLS, DNS, backups, or monitoring.
+- Host package installation or host firewall mutation.
+- Protecting against a malicious host user who owns the rootless Podman socket.
+- Protecting against untrusted code run inside the devbox; the devbox has the
+  host user's rootless-container authority.

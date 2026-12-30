@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+mkdir -p "$HOME/.config/opencode" "$HOME/.local/share/opencode" "$HOME/.cache" "$HOME/.local/state"
+if [ ! -f "$HOME/.config/opencode/opencode.json" ]; then
+    cp /opt/opencode/opencode.json "$HOME/.config/opencode/opencode.json"
+fi
+if [ "$#" -eq 0 ]; then
+    set -- sleep infinity
+fi
+exec "$@"
