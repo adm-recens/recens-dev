@@ -149,7 +149,7 @@ and unowned state. Do not repeat these:
 
 Implementation exists in this directory:
 
-- `recens` CLI (Python 3 standard library, version `0.1.3`) with `up`, `status`,
+- `recens` CLI (Python 3 standard library, version `0.1.4`) with `up`, `status`,
   `doctor`, `history`, `app`, `build`, `deploy`, `test`, `rollback`, `db`,
   `logs`, `prune`, `remove`, `work`, and `open`.
 - 3-line progress display, JSONL event log with redaction/rotation, and

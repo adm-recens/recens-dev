@@ -9,6 +9,73 @@ from typing import Any, Dict
 
 RULES_PATH = "/opt/opencode/harness-rules.md"
 OLD_DEFAULT_MODEL = "openrouter/deepseek/deepseek-v4-pro"
+MANAGED_PLUGINS = [
+    "/opt/opencode/plugins/caveman.js",
+    "/opt/opencode/plugins/graphify.js",
+    "/opt/opencode/node_modules/superpowers",
+]
+MANAGED_SKILLS = [
+    "/opt/opencode/skills/engineering",
+    "/opt/opencode/skills/ponytail",
+    "/opt/opencode/skills/ui",
+    "/opt/opencode/node_modules/superpowers/skills",
+]
+
+
+def _as_list(value: Any) -> list:
+    if value is None:
+        return []
+    if isinstance(value, list):
+        return list(value)
+    if isinstance(value, str):
+        return [value]
+    return []
+
+
+def _merge_unique(existing: Any, managed: list) -> tuple:
+    items = _as_list(existing)
+    changed = False
+    for entry in managed:
+        if entry not in items:
+            items.append(entry)
+            changed = True
+    return items, changed
+
+
+def _normalize_plugin(config: Dict[str, Any]) -> bool:
+    changed = False
+    base = _as_list(config.get("plugin"))
+    if "plugins" in config:
+        legacy = config.pop("plugins")
+        for item in _as_list(legacy):
+            if item not in base:
+                base.append(item)
+        changed = True
+    merged, _merged_changed = _merge_unique(base, MANAGED_PLUGINS)
+    if config.get("plugin") != merged:
+        config["plugin"] = merged
+        changed = True
+    return changed
+
+def _normalize_skills(config: Dict[str, Any]) -> bool:
+    value = config.get("skills")
+    managed = list(MANAGED_SKILLS)
+    if isinstance(value, dict):
+        paths, changed = _merge_unique(value.get("paths"), managed)
+        if changed:
+            updated = dict(value)
+            updated["paths"] = paths
+            config["skills"] = updated
+        return changed
+    if isinstance(value, list) or value is None or isinstance(value, str):
+        merged, changed = _merge_unique(value, managed)
+        if changed or value is None:
+            if config.get("skills") != merged:
+                config["skills"] = merged
+                return True
+        return False
+    config["skills"] = managed
+    return True
 
 
 def migrate(user_path: Path, seed_path: Path) -> None:
@@ -43,6 +110,10 @@ def migrate(user_path: Path, seed_path: Path) -> None:
         changed = True
     if config.get("model") == OLD_DEFAULT_MODEL:
         config.pop("model", None)
+        changed = True
+    if _normalize_plugin(config):
+        changed = True
+    if _normalize_skills(config):
         changed = True
     if not changed:
         return

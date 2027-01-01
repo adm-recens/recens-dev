@@ -130,7 +130,12 @@ class Integration:
                     "import json; "
                     "c=json.load(open('/home/devbox/.config/opencode/opencode.json')); "
                     "assert 'model' not in c; "
+                    "assert 'plugins' not in c; "
                     "assert c.get('default_agent') == 'plan'; "
+                    "assert len(c.get('plugin', [])) == 3; "
+                    "skills=c.get('skills'); "
+                    "paths=skills if isinstance(skills, list) else skills.get('paths', []); "
+                    "assert len(paths) >= 4; "
                     "assert '/opt/opencode/harness-rules.md' in c.get('instructions', []); "
                     "open('/opt/opencode/harness-rules.md').read()"
                 ),
@@ -141,6 +146,14 @@ class Integration:
             "devbox global harness rules or config migration missing: "
             + rules_check.stderr.decode("utf-8", "replace")
         )
+        debug_cfg = self.podman.exec_capture(devbox_id, ["opencode", "debug", "config"], check=False)
+        assert debug_cfg.returncode == 0, debug_cfg.stderr.decode("utf-8", "replace")
+        resolved = json.loads(debug_cfg.stdout.decode("utf-8", "replace"))
+        assert len(resolved.get("plugin", [])) >= 3, resolved.get("plugin")
+        assert len((resolved.get("skills") or {}).get("paths", [])) >= 4, resolved.get("skills")
+        skill_check = self.podman.exec_capture(devbox_id, ["opencode", "debug", "skill"], check=False)
+        assert skill_check.returncode == 0, skill_check.stderr.decode("utf-8", "replace")
+        assert b'"name"' in skill_check.stdout, "opencode debug skill returned no skills"
 
         # Unrelated resource that must survive every harness operation.
         self.unrelated = f"recens-it-unrelated-{os.getpid()}"

@@ -227,7 +227,16 @@ def main() -> int:
         module.migrate(user, seed)
         migrated = json.loads(user.read_text(encoding="utf-8"))
         assert "model" not in migrated
-        assert migrated["skills"] == ["/custom"]
+        assert "/custom" in migrated["skills"]
+        for managed in (
+            "/opt/opencode/skills/engineering",
+            "/opt/opencode/skills/ponytail",
+            "/opt/opencode/skills/ui",
+            "/opt/opencode/node_modules/superpowers/skills",
+        ):
+            assert managed in migrated["skills"]
+        assert len(migrated["plugin"]) == 3
+        assert "/opt/opencode/plugins/caveman.js" in migrated["plugin"]
         assert "/opt/opencode/harness-rules.md" in migrated["instructions"]
         assert "/custom.md" in migrated["instructions"]
         user.write_text(json.dumps({"model": "google/custom-model"}), encoding="utf-8")
@@ -237,7 +246,10 @@ def main() -> int:
         seed_config = json.loads(seed.read_text(encoding="utf-8"))
         assert "model" not in seed_config
         assert seed_config.get("default_agent") == "plan"
+        assert "plugins" not in seed_config
+        assert len(seed_config["plugin"]) == 3
         assert "/opt/opencode/harness-rules.md" in seed_config["instructions"]
+        assert len(seed_config["skills"]) == 4
         # Existing explicit default_agent choice is preserved; missing gets plan.
         user.write_text(json.dumps({"default_agent": "build"}), encoding="utf-8")
         module.migrate(user, seed)
@@ -247,6 +259,40 @@ def main() -> int:
         module.migrate(user, seed)
         defaulted = json.loads(user.read_text(encoding="utf-8"))
         assert defaulted["default_agent"] == "plan"
+        assert len(defaulted["skills"]) == 4
+        assert len(defaulted["plugin"]) == 3
+        # Legacy plugins key and custom entries are normalized/preserved.
+        user.write_text(
+            json.dumps(
+                {
+                    "plugins": ["/custom/legacy-plugin.js"],
+                    "plugin": ["/custom/plugin.js"],
+                    "skills": {
+                        "paths": ["/custom/skill"],
+                        "urls": ["https://example.invalid/skills.json"],
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        module.migrate(user, seed)
+        normalized = json.loads(user.read_text(encoding="utf-8"))
+        assert "plugins" not in normalized
+        assert "/custom/legacy-plugin.js" in normalized["plugin"]
+        assert "/custom/plugin.js" in normalized["plugin"]
+        assert len(normalized["plugin"]) == 5
+        assert "/custom/skill" in normalized["skills"]["paths"]
+        assert len(normalized["skills"]["paths"]) == 5
+        assert normalized["skills"]["urls"] == ["https://example.invalid/skills.json"]
+        # Legacy plugins with no modern key must still be assigned to plugin.
+        user.write_text(
+            json.dumps({"plugins": ["/opt/opencode/plugins/caveman.js", "/opt/opencode/plugins/graphify.js", "/opt/opencode/node_modules/superpowers"]}),
+            encoding="utf-8",
+        )
+        module.migrate(user, seed)
+        only_legacy = json.loads(user.read_text(encoding="utf-8"))
+        assert "plugins" not in only_legacy
+        assert len(only_legacy["plugin"]) == 3
 
     # Descriptor rejects secret material when a provider key is present in the host env.
     secret_value = "fake-openrouter-sentinel-789"
@@ -410,7 +456,7 @@ def main() -> int:
         assert "demo" not in manifest["apps"]
 
     from recens_dev import __version__
-    assert __version__ == "0.1.3", __version__
+    assert __version__ == "0.1.4", __version__
 
     print("unit checks passed")
     return 0

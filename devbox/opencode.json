@@ -4,7 +4,7 @@
   "instructions": [
     "/opt/opencode/harness-rules.md"
   ],
-  "plugins": [
+  "plugin": [
     "/opt/opencode/plugins/caveman.js",
     "/opt/opencode/plugins/graphify.js",
     "/opt/opencode/node_modules/superpowers"

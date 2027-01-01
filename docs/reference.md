@@ -277,7 +277,7 @@ No fixed model is pinned. OpenRouter models are only listed when
 
 ### `version`
 
-Prints `recens-dev <version>` (currently `0.1.3`).
+Prints `recens-dev <version>` (currently `0.1.4`).
 
 ## Project descriptor: `recens.json`
 
@@ -517,11 +517,13 @@ plugins under `/opt/opencode/plugins`, npm packages under
 `/opt/opencode/node_modules`, CLI under `/opt/recens`, static `podman-remote` in
 `/usr/bin`, Chromium at `/usr/bin/chromium`.
 `/home/devbox/.config/opencode/opencode.json` is seeded from the image and
-persisted in the devbox home volume. The seed sets `"default_agent": "plan"` so
-new opencode sessions start in Plan mode. On container start, migration
-additively adds the harness-rules instruction if absent and sets
-`default_agent` to `plan` when missing (preserving an explicit user choice),
-removes only the old shipped default model
+persisted in the devbox home volume. The seed sets `"default_agent": "plan"` and
+uses opencode's `"plugin"` key (not `"plugins"`), with the three pinned plugins
+and four skill roots. On container start, migration additively adds the
+harness-rules instruction if absent, normalizes legacy `"plugins"` into
+`"plugin"`, ensures the managed plugin and skill entries are present (preserving
+user entries and `skills.urls`), sets `default_agent` to `plan` when missing
+(preserving an explicit user choice), removes only the old shipped default model
 (`openrouter/deepseek/deepseek-v4-pro`) if still unchanged, and preserves
 user-edited models/skills/instructions. The devbox container is recreated if its
 old config still embeds provider env keys.
