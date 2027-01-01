@@ -236,7 +236,17 @@ def main() -> int:
         assert custom["model"] == "google/custom-model"
         seed_config = json.loads(seed.read_text(encoding="utf-8"))
         assert "model" not in seed_config
+        assert seed_config.get("default_agent") == "plan"
         assert "/opt/opencode/harness-rules.md" in seed_config["instructions"]
+        # Existing explicit default_agent choice is preserved; missing gets plan.
+        user.write_text(json.dumps({"default_agent": "build"}), encoding="utf-8")
+        module.migrate(user, seed)
+        preserved = json.loads(user.read_text(encoding="utf-8"))
+        assert preserved["default_agent"] == "build"
+        user.write_text(json.dumps({"skills": []}), encoding="utf-8")
+        module.migrate(user, seed)
+        defaulted = json.loads(user.read_text(encoding="utf-8"))
+        assert defaulted["default_agent"] == "plan"
 
     # Descriptor rejects secret material when a provider key is present in the host env.
     secret_value = "fake-openrouter-sentinel-789"
@@ -267,6 +277,13 @@ def main() -> int:
 
         def inspect(self, kind, ref):
             return {"Config": {"Env": ["OPENROUTER_API_KEY=old-value"]}}
+
+        def run(self, args, **kwargs):
+            from types import SimpleNamespace
+
+            self.args = list(args)
+            self.kwargs = kwargs
+            return SimpleNamespace(returncode=0)
 
     with tempfile.TemporaryDirectory() as tmp:
         paths = config_paths(
@@ -299,11 +316,17 @@ def main() -> int:
                 raise AssertionError("open should refuse without a provider key")
             os.environ["OPENROUTER_API_KEY"] = "open-path-test-sentinel"
             try:
-                open_session(paths, manifest, fake, "/tmp")
-            except RecensError as exc:
-                assert "working directory must be inside the projects root" in str(exc), str(exc)
-            else:
-                raise AssertionError("open should reject paths outside projects root")
+                try:
+                    open_session(paths, manifest, fake, "/tmp")
+                except RecensError as exc:
+                    assert "working directory must be inside the projects root" in str(exc), str(exc)
+                else:
+                    raise AssertionError("open should reject paths outside projects root")
+                model = "openrouter/deepseek/deepseek-v4.1-flash-1214"
+                assert open_session(paths, manifest, fake, model=model) == 0
+                assert fake.args[-3:] == ["opencode", "--model", model], fake.args
+                assert "--env" in fake.args and "OPENROUTER_API_KEY" in fake.args
+                assert fake.kwargs.get("env", {}).get("OPENROUTER_API_KEY") == "open-path-test-sentinel"
             finally:
                 os.environ.pop("OPENROUTER_API_KEY", None)
         finally:
@@ -387,7 +410,7 @@ def main() -> int:
         assert "demo" not in manifest["apps"]
 
     from recens_dev import __version__
-    assert __version__ == "0.1.2", __version__
+    assert __version__ == "0.1.3", __version__
 
     print("unit checks passed")
     return 0

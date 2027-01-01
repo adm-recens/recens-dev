@@ -12,8 +12,10 @@ routing, and data do not belong here.
 
 ## What it provides
 
-- **Devbox** — one rootless container per installation with opencode, pinned
-  skills/plugins, MCP servers, Chromium, `podman-remote`, and the `recens` CLI.
+- **Devbox** — one rootless container per installation with opencode (starting
+  in Plan mode), pinned skills/plugins, MCP servers, Chromium, `podman-remote`,
+  and the `recens` CLI. Media/Android tools are intentionally not baked in;
+  `toolboxes/` holds placeholders for future on-demand containers.
 - **Per-app testboxes** — immutable runtime images, one active testbox per
   application, reachable on loopback and an explicit LAN address.
 - **Shared PostgreSQL** — one container, no host-published port, per-app
@@ -79,7 +81,10 @@ read -rsp "OpenRouter API key: " OPENROUTER_API_KEY && echo && export OPENROUTER
 
 Provider keys are read only from the host environment at `recens work`/`recens open`
 time; set one once per host shell session and use it for any project. The harness
-never writes keys to config, state, logs, images, or project files. See the
+never writes keys to config, state, logs, images, or project files. OpenRouter
+models (such as `openrouter/deepseek/deepseek-v4.1-flash-1214`) only appear when
+`OPENROUTER_API_KEY` is present in the opencode session; use `/models` or pass
+`--model provider/model` to `work`/`open`. See the
 [user guide](docs/user-guide.md) for detailed key, LAN-address, and working-directory
 instructions. After a host reboot, run `./recens up` again to resume the stored
 installation.
@@ -115,8 +120,8 @@ and can be copied into the projects root to try the loop.
 | `recens logs SLUG [--ingress] [--no-follow]` | Show/follow the testbox or ingress logs. |
 | `recens prune [--yes]` | Preview/remove old harness-owned iteration images. |
 | `recens remove [--purge]` | Stop/remove harness containers and networks; `--purge` deletes owned data/images/state/logs. |
-| `recens work SLUG` | Open opencode in the devbox on the app with its development database URL. |
-| `recens open [PATH]` | Open opencode in the devbox without an application (`/projects` by default, or a path under the projects root). |
+| `recens work SLUG [--model PROVIDER/MODEL]` | Open opencode in the devbox on the app with its development database URL. |
+| `recens open [PATH] [--model PROVIDER/MODEL]` | Open opencode in the devbox without an application (`/projects` by default, or a path under the projects root). |
 | `recens version` | Print the harness version. |
 
 Run `recens <command> --help` for accepted flags. Common flags:

@@ -226,6 +226,15 @@ them with state. Logging failures warn once and never alter lifecycle results.
 - Updates are explicit: change the pinned reference/lockfile, rebuild, and
   review the generated configuration/state. The harness does not self-update.
 
+## Media/Android tools and toolboxes
+
+The base devbox does not include Blender, GIMP, DaVinci Resolve, FFmpeg,
+ImageMagick, Android SDK/NDK, GUI/GPU/display passthrough, or host-installed
+productive applications. `toolboxes/` contains placeholders only and nothing
+there is built by `up`. Future toolboxes must be separate pinned on-demand
+containers with scoped ownership, never mounted into testboxes, and never granted
+host home/GUI/GPU/device access without an explicit approved design.
+
 ## Out of scope
 
 - Multi-user/multi-tenant isolation on one host.

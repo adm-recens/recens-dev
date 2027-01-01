@@ -81,6 +81,10 @@ host
 - Language-specific build and test toolchains live in application build/test
   images when practical. Do not turn the devbox into an image containing every
   enterprise runtime.
+- Media/image/video/Android tools are not baked into the base devbox or built by
+  `up`. Optional toolboxes are separate, pinned, on-demand containers with
+  scoped ownership (see `toolboxes/README.md`); no host GUI/GPU/display/device
+  passthrough by default.
 - Mounts the configured projects root read-write at `/projects` and only the
   configuration and secrets it needs. Do not mount the host home directory.
 - Has access to the host rootless Podman socket so the agent can build images
@@ -416,7 +420,8 @@ Required cases:
   forwarded by variable name only into a `recens work`/`recens open` session,
   never persisted or passed to builds/testboxes. Leak guards scan build
   contexts/descriptors and refuse key material; `work`/`open`/`doctor` scan
-  project files by path. Opencode uses the provider default model and loads
-  baked global harness rules in every project. The rules require explicit
+  project files by path. Opencode starts in the built-in Plan agent by default
+  (`default_agent: plan`), uses the provider default model, and loads baked
+  global harness rules in every project. The rules require explicit
   confirmation before commits, meaningful commit messages, never pushing, and
   reporting leaks/failed migrations instead of bypassing safeguards.

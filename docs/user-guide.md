@@ -495,10 +495,16 @@ rootless-container authority; see [security.md](security.md).
 
 ### Open the devbox
 
+New opencode sessions start in the built-in **Plan** agent by default
+(`default_agent: plan`); Plan mode disallows edit tools. Switch to Build in
+opencode's agent picker when you are ready to edit files.
+
 With an application and its development database:
 
 ```bash
 ./recens work myapp
+# optional explicit model:
+# ./recens work myapp --model openrouter/deepseek/deepseek-v4.1-flash-1214
 ```
 
 `work` ensures the app's development database exists, sets `DATABASE_URL` to
@@ -513,6 +519,8 @@ Without an application or a working directory:
 ./recens open
 # or open a directory under the projects root:
 ./recens open myapp
+# optional explicit model:
+# ./recens open --model openrouter/deepseek/deepseek-v4.1-flash-1214
 ```
 
 `open` starts opencode in the devbox without a registered app and without
@@ -567,7 +575,30 @@ export OPENROUTER_API_KEY
   and during `doctor`, project files are scanned and leaks are reported by path
   (rotate the key if it was committed or pushed).
 - No fixed default model is configured in the devbox. opencode uses the
-  provider/configured default; pick or change models freely with `/models`.
+  provider/configured default; pick or change models freely with `/models`, or
+  pass `--model provider/model` to `recens work`/`recens open`.
+
+### Model selection and visibility
+
+Model lists are provider-scoped. OpenRouter models (including
+`openrouter/deepseek/deepseek-v4.1-flash-1214`) only appear when
+`OPENROUTER_API_KEY` is present in the opencode session. Google Gemini and
+Moonshot models behave the same way for their keys.
+
+- Launch from the host with `./recens work <app>` or `./recens open`; running
+  `opencode` from a plain devbox shell does not receive host provider keys.
+- Confirm the provider is detected by name with `./recens doctor`.
+- In opencode use `/models` and search for the model name. To select it
+  directly, pass `--model`, for example:
+  ```bash
+  ./recens open --model openrouter/deepseek/deepseek-v4.1-flash-1214
+  ./recens work myapp --model openrouter/deepseek/deepseek-v4.1-flash-1214
+  ```
+- Inside the devbox, `opencode models` lists available models. If the cached
+  catalog looks stale, run `opencode models --refresh` inside the devbox (or
+  restart opencode) and try again.
+- No fixed model is pinned; without `--model` opencode uses the provider or
+  configured default.
 
 The baked global harness rules file (`/opt/opencode/harness-rules.md`) is loaded
 into every opencode session in any project. It requires keeping secrets out of
@@ -904,6 +935,7 @@ substitute for firewall verification.
 | `remove` inside devbox errors | Run `remove` / `remove --purge` on the host, not inside the devbox. |
 | `opencode` asks for auth / `work` or `open` says no provider key | Follow [Configure provider API keys](#configure-provider-api-keys): export `OPENROUTER_API_KEY`, `MOONSHOT_API_KEY`, or `GEMINI_API_KEY` in the host environment and run from the host. |
 | Cannot connect from phone / wrong LAN address | Run `ip -4 -o addr show scope global`, pass `./recens up --lan-address <host-lan-ip>`, verify the address is assigned and reachable, and open only the app port in the firewall. |
+| Model missing from opencode model list | Confirm its provider key is present (`./recens doctor`), launch via `./recens work`/`./recens open` from the host (not a plain devbox shell), search `/models`, and run `opencode models --refresh` inside the devbox if the catalog is cached/stale. OpenRouter models only appear when `OPENROUTER_API_KEY` is in the session. |
 | `secret scan detected provider key material` | Remove the file/content, do not commit it, and rotate the key if it was committed or pushed. `./recens history` shows the command; `./recens doctor` scans registered project trees. |
 | Need to see what `recens` did or why it failed | Run `./recens history --limit 50` (or `--json`); logs are under `<state>/logs/`. |
 | `work` cannot find app | Run `./recens app add` and `./recens up` first; app must be registered and devbox running. |
@@ -925,6 +957,10 @@ substitute for firewall verification.
 - No source backup; use Git.
 - No image registry in the development loop; images live in the host rootless
   store.
+- Media/image/video/Android toolchains (Blender, GIMP, DaVinci Resolve, FFmpeg,
+  ImageMagick, Android SDK/NDK, GUI/GPU/display/device passthrough) are not
+  installed in the base devbox. `toolboxes/` contains placeholders only; future
+  toolboxes are separate on-demand pinned containers, not built by `up`.
 - The devbox trusts the host rootless Podman socket by design; a strict
   host-driven mode without the socket is not implemented.
 - No production App Store catalogue, authentication, subscriptions, or routing

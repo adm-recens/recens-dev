@@ -206,6 +206,8 @@ def work(
     secrets: Dict[str, Any],
     podman: Podman,
     slug: str,
+    *,
+    model: Optional[str] = None,
 ) -> int:
     app = manifest.get("apps", {}).get(slug)
     if app is None:
@@ -226,6 +228,7 @@ def work(
             "no provider API key in the host environment; export OPENROUTER_API_KEY, "
             "MOONSHOT_API_KEY, or GEMINI_API_KEY and rerun 'recens work " + slug + "'"
         )
+    model = model.strip() if model else None
     ensure_app_databases(paths, manifest, secrets, app, podman)
     dev_net = resource_name(manifest, "devbox-net")
     host = pg_ip(podman, manifest, dev_net)
@@ -237,13 +240,14 @@ def work(
     eventlog.emit(
         "action",
         message=f"work session started for {slug}",
-        data={"providers": providers.present_slugs(), "project": app["path"]},
+        data={"providers": providers.present_slugs(), "project": app["path"], "model": model},
     )
     rc = 0
     try:
+        opencode_argv = ["opencode"] + (["--model", model] if model else [])
         if paths.in_devbox:
             proc = run(
-                ["opencode"],
+                opencode_argv,
                 capture=False,
                 check=False,
                 env=child_env,
@@ -260,7 +264,7 @@ def work(
                     "--workdir",
                     f"/projects/{app['path']}" if app["path"] else "/projects",
                     container,
-                    "opencode",
+                    *opencode_argv,
                 ]
             )
             proc = podman.run(
@@ -290,6 +294,8 @@ def open_session(
     manifest: Dict[str, Any],
     podman: Podman,
     target: Optional[str] = None,
+    *,
+    model: Optional[str] = None,
 ) -> int:
     container = manifest.get("core", {}).get("containers", {}).get("devbox", {}).get("id")
     if not container or not podman.exists("container", container):
@@ -307,6 +313,7 @@ def open_session(
             "no provider API key in the host environment; export OPENROUTER_API_KEY, "
             "MOONSHOT_API_KEY, or GEMINI_API_KEY and rerun 'recens open'"
         )
+    model = model.strip() if model else None
     root_client = Path(paths.client_projects_root).resolve()
     if target:
         candidate = Path(target).expanduser()
@@ -336,13 +343,18 @@ def open_session(
     eventlog.emit(
         "action",
         message="open session started",
-        data={"providers": providers.present_slugs(), "working_directory": rel_text or "."},
+        data={
+            "providers": providers.present_slugs(),
+            "working_directory": rel_text or ".",
+            "model": model,
+        },
     )
     rc = 0
     try:
+        opencode_argv = ["opencode"] + (["--model", model] if model else [])
         if paths.in_devbox:
             proc = run(
-                ["opencode"],
+                opencode_argv,
                 capture=False,
                 check=False,
                 env=child_env,
@@ -354,7 +366,7 @@ def open_session(
             args = ["exec", "-it"]
             for name in present:
                 args.extend(["--env", name])
-            args.extend(["--workdir", container_workdir, container, "opencode"])
+            args.extend(["--workdir", container_workdir, container, *opencode_argv])
             proc = podman.run(
                 args,
                 capture=False,

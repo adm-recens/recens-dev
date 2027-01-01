@@ -239,7 +239,7 @@ Must run on the host (refused inside the devbox).
 ### `work`
 
 ```text
-recens work SLUG
+recens work SLUG [--model PROVIDER/MODEL]
 ```
 
 From the host: requires at least one of `OPENROUTER_API_KEY`,
@@ -261,20 +261,23 @@ See also [Configure provider API keys](user-guide.md#configure-provider-api-keys
 ### `open`
 
 ```text
-recens open [PATH]
+recens open [PATH] [--model PROVIDER/MODEL]
 ```
 
 Opens opencode inside the devbox without a registered application and without
 `DATABASE_URL`. With no `PATH`, uses `/projects` (the projects root); an optional
 `PATH` must resolve inside the projects root. Uses the same host-env-only
 provider-key preflight, name-only forwarding, session-only key handling, and
-post-session leak scan as `work`. Requires the running devbox. Keep the working
-directory out of project source if you do not want `opencode` project context;
-`/projects` is the default root without selecting an app.
+post-session leak scan as `work`. Requires the running devbox. With no `PATH`
+it uses `/projects` (projects root, no app selected). `--model` is passed to
+opencode as `--model`; without it opencode uses its provider/configured default.
+No fixed model is pinned. OpenRouter models are only listed when
+`OPENROUTER_API_KEY` is present in the opened session; launch from the host via
+`work`/`open` rather than a plain devbox shell.
 
 ### `version`
 
-Prints `recens-dev <version>` (currently `0.1.2`).
+Prints `recens-dev <version>` (currently `0.1.3`).
 
 ## Project descriptor: `recens.json`
 
@@ -514,11 +517,14 @@ plugins under `/opt/opencode/plugins`, npm packages under
 `/opt/opencode/node_modules`, CLI under `/opt/recens`, static `podman-remote` in
 `/usr/bin`, Chromium at `/usr/bin/chromium`.
 `/home/devbox/.config/opencode/opencode.json` is seeded from the image and
-persisted in the devbox home volume. On container start, migration additively
-adds the harness-rules instruction if absent, removes only the old shipped
-default model (`openrouter/deepseek/deepseek-v4-pro`) if still unchanged, and
-preserves user-edited models/skills/instructions. The devbox container is
-recreated if its old config still embeds provider env keys.
+persisted in the devbox home volume. The seed sets `"default_agent": "plan"` so
+new opencode sessions start in Plan mode. On container start, migration
+additively adds the harness-rules instruction if absent and sets
+`default_agent` to `plan` when missing (preserving an explicit user choice),
+removes only the old shipped default model
+(`openrouter/deepseek/deepseek-v4-pro`) if still unchanged, and preserves
+user-edited models/skills/instructions. The devbox container is recreated if its
+old config still embeds provider env keys.
 
 Mounts created by `up`:
 
@@ -532,6 +538,14 @@ Mounts created by `up`:
 
 The devbox container uses `--userns=keep-id`, host UID/GID, and
 `--security-opt label=disable`; it does not mount the host home directory.
+
+## Optional toolboxes
+
+`toolboxes/` contains placeholder documentation only for future on-demand
+media/image/video and Android tool containers. Nothing there is built by `up`,
+baked into the devbox image, or attached to testboxes. Future toolboxes must be
+separate pinned/owned containers built only when required, with no default host
+GUI/GPU/display/device passthrough.
 
 ## Event log
 

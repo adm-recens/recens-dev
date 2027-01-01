@@ -78,8 +78,11 @@ harness.
   `recens work`/`recens open` session; never persisted, logged, or passed to
   builds/testboxes. Build/deploy guards refuse leaked keys; `work`/`open` and
   `doctor` scan projects by path.
-- opencode uses the provider default model (no fixed model in config) and loads
-  a baked global harness-rules file in every project. The rules require explicit
+- opencode starts in the built-in Plan agent by default (`default_agent: plan`),
+  uses the provider default model (no fixed model in config), and loads a baked
+  global harness-rules file in every project. Media/image/video/Android tools
+  are not baked into the devbox; `toolboxes/` contains placeholders for future
+  on-demand separate pinned containers only. The rules require explicit
   user confirmation before commit, a meaningful commit message, never pushing,
   and stopping/reporting leaks/failed migrations instead of bypassing safeguards.
 
@@ -146,14 +149,17 @@ and unowned state. Do not repeat these:
 
 Implementation exists in this directory:
 
-- `recens` CLI (Python 3 standard library, version `0.1.2`) with `up`, `status`,
+- `recens` CLI (Python 3 standard library, version `0.1.3`) with `up`, `status`,
   `doctor`, `history`, `app`, `build`, `deploy`, `test`, `rollback`, `db`,
   `logs`, `prune`, `remove`, `work`, and `open`.
 - 3-line progress display, JSONL event log with redaction/rotation, and
   `history` command; `up` resumes stored state after host reboot and prints the
   user guide link after initial setup.
-- `recens open [PATH]` opens opencode without an application; `app remove
-  --purge` and `remove --purge` clean app/state artifacts consistently.
+- `recens open [PATH]` opens opencode without an application (optional
+  `--model`); `work` also accepts `--model`. `app remove --purge` and
+  `remove --purge` clean app/state artifacts consistently.
+- `toolboxes/` placeholders document optional on-demand media/Android tool
+  containers; nothing there is built by `up` or baked into the devbox.
 - Host-env-only provider keys for OpenRouter/Moonshot/Gemini with session-only
   forwarding, build/deploy leak guards, post-`work`/`doctor` project scans, and
   baked global harness rules for every opencode project.

@@ -130,6 +130,7 @@ class Integration:
                     "import json; "
                     "c=json.load(open('/home/devbox/.config/opencode/opencode.json')); "
                     "assert 'model' not in c; "
+                    "assert c.get('default_agent') == 'plan'; "
                     "assert '/opt/opencode/harness-rules.md' in c.get('instructions', []); "
                     "open('/opt/opencode/harness-rules.md').read()"
                 ),

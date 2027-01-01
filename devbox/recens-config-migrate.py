@@ -23,6 +23,9 @@ def migrate(user_path: Path, seed_path: Path) -> None:
     if not isinstance(config, dict):
         return
     changed = False
+    if not config.get("default_agent"):
+        config["default_agent"] = "plan"
+        changed = True
     instructions = config.get("instructions")
     if instructions is None:
         config["instructions"] = [RULES_PATH]

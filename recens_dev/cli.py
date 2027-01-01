@@ -88,6 +88,8 @@ def _recovery_hint(args: argparse.Namespace) -> str:
     slug = getattr(args, "slug", None)
     if command == "up":
         return "./recens up"
+    if command == "open":
+        return "./recens open"
     if command in ("build", "deploy", "test", "rollback", "work", "logs") and slug:
         return f"./recens {command} {slug}"
     if command == "db" and getattr(args, "db_command", None) == "snapshot":
@@ -363,7 +365,9 @@ def cmd_app_remove(args: argparse.Namespace) -> int:
         manifest, secrets = _load(paths)
         app = state_get_app(manifest, args.slug)
         if args.purge and not args.yes:
-            raise RecensError("app purge removes test/development databases; pass --yes to confirm")
+            raise RecensError(
+                "app purge removes databases, uploads, snapshots, and app credentials; pass --yes to confirm"
+            )
         podman = Podman()
         steps = [
             "Stopping app containers and removing its network",
@@ -770,14 +774,14 @@ def cmd_work(args: argparse.Namespace) -> int:
     paths = _paths(args)
     manifest, secrets = _load(paths)
     podman = Podman()
-    return work(paths, manifest, secrets, podman, args.slug)
+    return work(paths, manifest, secrets, podman, args.slug, model=getattr(args, "model", None))
 
 
 def cmd_open(args: argparse.Namespace) -> int:
     paths = _paths(args)
     manifest = load_manifest(paths)
     podman = Podman()
-    return open_session(paths, manifest, podman, args.path)
+    return open_session(paths, manifest, podman, args.path, model=getattr(args, "model", None))
 
 
 def cmd_version(args: argparse.Namespace) -> int:
@@ -890,11 +894,13 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("open", help="open opencode in the devbox without an application")
     _add_common(p, suppress=True)
     p.add_argument("path", nargs="?", help="optional directory inside the projects root")
+    p.add_argument("--model", help="opencode model as provider/model")
     p.set_defaults(func=cmd_open)
 
     p = sub.add_parser("work", help="open opencode in an application with its development database")
     _add_common(p, suppress=True)
     p.add_argument("slug")
+    p.add_argument("--model", help="opencode model as provider/model")
     p.set_defaults(func=cmd_work)
 
     p = sub.add_parser("version", help="show the harness version")
