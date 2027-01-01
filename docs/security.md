@@ -90,10 +90,10 @@ Examples:
 
 ```bash
 # firewalld
-firewall-cmd --permanent --add-port=18081/tcp && firewall-cmd --reload
+firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="<lan-cidr>" port port="<port>" protocol="tcp" accept' && firewall-cmd --reload
 
 # ufw
-ufw allow from 192.168.1.0/24 to any port 18081 proto tcp
+ufw allow from <lan-cidr> to any port <port> proto tcp
 ```
 
 The network capability probe runs with host-network probe containers to verify
@@ -146,9 +146,9 @@ trust decision, not a host-wide SELinux change.
 Only `OPENROUTER_API_KEY`, `MOONSHOT_API_KEY`, and `GEMINI_API_KEY` are
 supported, and they are host-environment only:
 
-- `recens up` and devbox creation never read or copy them. `recens work` requires
-  at least one key and forwards present variable **names** (`podman exec --env
-  NAME`); values stay in the client environment, never argv, shell history,
+- `recens up` and devbox creation never read or copy them. `recens work` and
+  `recens open` require at least one key and forward present variable **names**
+  (`podman exec --env NAME`); values stay in the client environment, never argv,
   container config/inspect, state, or logs. Variables exist only for that
   session and are not persisted or added to shell profiles.
 - All non-`work` subprocesses (Podman build/deploy/test/db/logs, git, app runs)
@@ -163,10 +163,10 @@ supported, and they are host-environment only:
   build and reports paths only. Built image config/history is re-checked and a
   hit removes the image. Deploy/rollback refuse descriptors containing key
   material.
-- After `recens work`, the project tree is scanned and leaks are warned by path;
-  `recens doctor` performs the same scan for registered apps. The harness does
-  not edit project directories or Git hooks, so it cannot undo an arbitrary
-  commit. If a key reaches a commit or push, rotate it immediately.
+- After `recens work`/`recens open`, the working tree is scanned and leaks are
+  warned by path; `recens doctor` performs the same scan for registered apps.
+  The harness does not edit project directories or Git hooks, so it cannot undo
+  an arbitrary commit. If a key reaches a commit or push, rotate it immediately.
 - **Residual risk:** opencode must hold the key in its process environment to
   call the provider, and agent-spawned children inherit process environment.
   The controls prevent harness-generated leaks and block keys entering builds/
@@ -205,8 +205,11 @@ them with state. Logging failures warn once and never alter lifecycle results.
   Rollback refuses to run an old image against a differently versioned schema
   without the compatible pre-deploy snapshot.
 - `remove` without `--purge` stops/removes containers and networks but keeps
-  data volumes, images, registrations, snapshots, config, and secrets. `--purge`
-  deletes owned volumes/images/state. Always review before purging.
+  data volumes, images, registrations, snapshots, config, secrets, and event
+  logs. `--purge` deletes owned volumes/images/state/logs and cleans owned state
+  directories; always review before purging.
+- `app remove --purge` additionally drops app databases/upload volume and
+  deletes app snapshots and app secrets; plain `app remove` preserves them.
 - Project source directories are never edited or deleted by the harness. Source
   history and protection are Git's responsibility.
 

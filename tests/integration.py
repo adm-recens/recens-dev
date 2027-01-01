@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Optional
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from recens_dev import images, providers
+from recens_dev import USER_GUIDE_URL, images, providers
 from recens_dev.ingress import host_default_gateway, probe_egress
 from recens_dev.network import host_http_ok, host_python_json
 from recens_dev.podman import Podman
@@ -113,6 +113,7 @@ class Integration:
         self.prepare()
         up_proc = self.cli(["up"])
         assert "1. Done -- " in up_proc.stderr and "2. Now  -- " in up_proc.stderr and "3. Next -- " in up_proc.stderr, up_proc.stderr
+        assert f"User guide: {USER_GUIDE_URL}" in up_proc.stderr, up_proc.stderr
         assert PROVIDER_SENTINEL not in up_proc.stdout + up_proc.stderr
         manifest = self.manifest()
         lan = manifest["capability"].get("lan_address")
@@ -220,13 +221,17 @@ class Integration:
         finally:
             leak_path.unlink()
 
-        # work preflight fails clearly when no provider key is present.
+        # work/open preflight fail clearly when no provider key is present.
         saved_key = self.env.pop("OPENROUTER_API_KEY")
         try:
             no_key = self.cli(["work", "sampleapp"], check=False)
             assert no_key.returncode != 0
             assert "no provider API key" in no_key.stderr, no_key.stderr
             assert PROVIDER_SENTINEL not in no_key.stderr
+            open_no_key = self.cli(["open"], check=False)
+            assert open_no_key.returncode != 0
+            assert "no provider API key" in open_no_key.stderr, open_no_key.stderr
+            assert PROVIDER_SENTINEL not in open_no_key.stderr
         finally:
             self.env["OPENROUTER_API_KEY"] = saved_key
 
@@ -348,6 +353,28 @@ class Integration:
         self.cli(["app", "remove", "sampleapp2"])
         assert not self.podman.exists("container", app2_testbox), "app testbox not removed"
         assert not self.podman.exists("network", app2_net), "app network not removed"
+        # App purge removes snapshots, generated config, and app secrets.
+        project3 = self.projects / "sampleapp3"
+        shutil.copytree(
+            ROOT / "examples" / "sampleapp",
+            project3,
+            ignore=shutil.ignore_patterns("node_modules"),
+        )
+        descriptor = json.loads((project3 / "recens.json").read_text())
+        descriptor["slug"] = "sampleapp3"
+        (project3 / "recens.json").write_text(json.dumps(descriptor, indent=2) + "\n")
+        self.cli(["app", "add", str(project3)])
+        purge_snapshot = self.state / "snapshots" / "sampleapp3-manual-test.dump"
+        purge_snapshot.write_bytes(b"snapshot")
+        purge_ingress = self.state / "generated" / "ingress-sampleapp3.conf"
+        purge_ingress.write_text("conf\n", encoding="utf-8")
+        assert "sampleapp3" in self.secrets()["apps"]
+        self.cli(["app", "remove", "sampleapp3", "--purge", "--yes"])
+        assert "sampleapp3" not in self.manifest()["apps"]
+        assert "sampleapp3" not in self.secrets()["apps"]
+        assert not purge_snapshot.exists(), "app purge left snapshot"
+        assert not purge_ingress.exists(), "app purge left generated ingress config"
+
         self.cli(["remove"])
         core = self.manifest()["core"]
         for item in core.get("containers", {}).values():
@@ -359,6 +386,9 @@ class Integration:
         assert self.podman.exists("container", self.unrelated), "unrelated container was removed by purge"
         assert not (self.state / "manifest.json").exists(), "purge left the manifest"
         assert not (self.state / "logs").exists(), "purge left the event logs"
+        assert not (self.state / "snapshots").exists(), "purge left snapshots directory"
+        assert not (self.state / "generated").exists(), "purge left generated directory"
+        assert not self.state.exists(), "purge left the state directory"
         assert not self.podman.exists("volume", resource_name(before, "pgdata")), "purge left pgdata"
         print("integration checks passed")
         print(json.dumps({"lan": lan, "port": port1, "capability": before["capability"]["mode"]}, indent=2))

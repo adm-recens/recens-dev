@@ -284,3 +284,97 @@ def work(
                 data={"scope": slug, "paths": leaks[:50]},
             )
     return rc
+
+def open_session(
+    paths: Paths,
+    manifest: Dict[str, Any],
+    podman: Podman,
+    target: Optional[str] = None,
+) -> int:
+    container = manifest.get("core", {}).get("containers", {}).get("devbox", {}).get("id")
+    if not container or not podman.exists("container", container):
+        raise RecensError("devbox is not running; run 'recens up'")
+    if not podman.container_running(container):
+        raise RecensError("devbox is stopped; run 'recens up'")
+    present = providers.present_env()
+    if not present:
+        if paths.in_devbox:
+            raise RecensError(
+                "no provider API key in this environment; provider keys are forwarded from the host, "
+                "so run 'recens open' on the host"
+            )
+        raise RecensError(
+            "no provider API key in the host environment; export OPENROUTER_API_KEY, "
+            "MOONSHOT_API_KEY, or GEMINI_API_KEY and rerun 'recens open'"
+        )
+    root_client = Path(paths.client_projects_root).resolve()
+    if target:
+        candidate = Path(target).expanduser()
+        if not candidate.is_absolute():
+            candidate = root_client / candidate
+        try:
+            resolved = candidate.resolve()
+            rel = resolved.relative_to(root_client)
+        except (OSError, ValueError) as exc:
+            raise RecensError(
+                f"working directory must be inside the projects root {paths.client_projects_root}: {target}"
+            ) from exc
+        if not resolved.is_dir():
+            raise RecensError(f"working directory does not exist: {target}")
+        rel_text = rel.as_posix()
+        if rel_text == ".":
+            rel_text = ""
+        scan_root = paths.project_path(rel_text)
+        container_workdir = str(resolved) if paths.in_devbox else f"/projects/{rel_text}" if rel_text else "/projects"
+    else:
+        rel_text = ""
+        scan_root = paths.project_path("")
+        container_workdir = str(paths.client_projects_root) if paths.in_devbox else "/projects"
+
+    child_env = providers.sanitized_env()
+    child_env.update(present)
+    eventlog.emit(
+        "action",
+        message="open session started",
+        data={"providers": providers.present_slugs(), "working_directory": rel_text or "."},
+    )
+    rc = 0
+    try:
+        if paths.in_devbox:
+            proc = run(
+                ["opencode"],
+                capture=False,
+                check=False,
+                env=child_env,
+                allow_provider_env=True,
+                cwd=str(scan_root),
+            )
+            rc = proc.returncode
+        else:
+            args = ["exec", "-it"]
+            for name in present:
+                args.extend(["--env", name])
+            args.extend(["--workdir", container_workdir, container, "opencode"])
+            proc = podman.run(
+                args,
+                capture=False,
+                check=False,
+                env=child_env,
+                allow_provider_env=True,
+            )
+            rc = proc.returncode
+    finally:
+        leaks = leakguard.scan_tree(Path(scan_root), list(present.values()))
+        if leaks:
+            message = leakguard.format_leak_warning(
+                f"working directory '{rel_text or os.path.basename(str(scan_root))}'", leaks
+            )
+            print(f"recens: warning: {message}", file=sys.stderr)
+            eventlog.emit(
+                "leak.detected",
+                level="error",
+                message=message,
+                status="warning",
+                data={"scope": rel_text or ".", "paths": leaks[:50]},
+            )
+    return rc

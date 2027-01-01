@@ -31,7 +31,8 @@ routing, and data do not belong here.
   reboot resume through `recens up`.
 - **Safer AI credentials** — only `OPENROUTER_API_KEY`, `MOONSHOT_API_KEY`,
   and `GEMINI_API_KEY` from the host environment, forwarded only into a
-  `recens work` session; never persisted, logged, or copied into builds.
+  `recens work` or `recens open` session; never persisted, logged, or copied
+  into builds.
 
 ## Requirements
 
@@ -54,22 +55,34 @@ macOS and Windows are not claimed supported; Linux is the verified target.
 git clone https://github.com/adm-recens/recens-dev.git
 cd recens-dev
 
-./recens up --lan-address 192.168.1.50
+# Find your host's non-loopback LAN IPv4:
+#   ip -4 -o addr show scope global
+LAN_IP=192.168.1.50   # replace with your host's LAN IPv4
+./recens up --lan-address "$LAN_IP"
 ./recens doctor
 
-./recens app add /path/under/~/Projects/myapp
-./recens build myapp
-./recens test myapp
+# Create the projects root (and copy the sample app).
+mkdir -p ~/Projects
+cp -r examples/sampleapp ~/Projects/sampleapp
+./recens app add sampleapp
+./recens build sampleapp
+./recens test sampleapp
 ./recens status
 
-# Export one of the supported provider keys in the host environment.
-export OPENROUTER_API_KEY=...
-./recens work myapp
+# Export one key in this host shell; it is reused for every project.
+read -rsp "OpenRouter API key: " OPENROUTER_API_KEY && echo && export OPENROUTER_API_KEY
+./recens work sampleapp
+
+# Open opencode without registering an application:
+./recens open
 ```
 
-Provider keys are read only from the host environment at `recens work` time.
-The harness never writes them to config, state, logs, images, or project files.
-After a host reboot, run `./recens up` again to resume the stored installation.
+Provider keys are read only from the host environment at `recens work`/`recens open`
+time; set one once per host shell session and use it for any project. The harness
+never writes keys to config, state, logs, images, or project files. See the
+[user guide](docs/user-guide.md) for detailed key, LAN-address, and working-directory
+instructions. After a host reboot, run `./recens up` again to resume the stored
+installation.
 
 
 `recens app add` requires the project to be under the configured projects root
@@ -90,7 +103,7 @@ and can be copied into the projects root to try the loop.
 | `recens doctor` | Read-only prerequisite, state, mount, image, database, firewall, provider-key presence, and project leak checks. |
 | `recens history [--limit N] [--app SLUG] [--json]` | Show recent harness event log entries (redacted). |
 | `recens app add PATH` | Register a project under the projects root. |
-| `recens app remove SLUG [--purge]` | Remove an app's containers/network/images; preserve DB/data unless `--purge`. |
+| `recens app remove SLUG [--purge]` | Remove an app's containers/network/images/config; preserve DB/data/snapshots/secrets unless `--purge`. |
 | `recens app list` | List registered applications. |
 | `recens build SLUG` | Build the `runtime` target as a new immutable iteration. |
 | `recens deploy SLUG [--iteration ID] [--fresh-db] [--no-smoke]` | Replace the active testbox, applying the DB policy and health/smoke checks. |
@@ -101,8 +114,9 @@ and can be copied into the projects root to try the loop.
 | `recens db restore SLUG FILE --yes` | Restore the test database from a snapshot and restart the current testbox. |
 | `recens logs SLUG [--ingress] [--no-follow]` | Show/follow the testbox or ingress logs. |
 | `recens prune [--yes]` | Preview/remove old harness-owned iteration images. |
-| `recens remove [--purge]` | Stop/remove harness containers and networks; `--purge` deletes owned data/images/state. |
+| `recens remove [--purge]` | Stop/remove harness containers and networks; `--purge` deletes owned data/images/state/logs. |
 | `recens work SLUG` | Open opencode in the devbox on the app with its development database URL. |
+| `recens open [PATH]` | Open opencode in the devbox without an application (`/projects` by default, or a path under the projects root). |
 | `recens version` | Print the harness version. |
 
 Run `recens <command> --help` for accepted flags. Common flags:

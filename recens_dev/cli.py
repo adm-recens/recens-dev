@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from . import __version__, eventlog, images, progress, providers, redaction
+from . import USER_GUIDE_URL, __version__, eventlog, images, progress, providers, redaction
 from .apps import add_app, remove_app
 from .build import build_iteration, latest_iteration, prune_images
 from .config import config_paths, ensure_config, load_config, save_config
@@ -28,7 +28,7 @@ from .deploy import (
     rollback_iteration,
     stop_active,
 )
-from .devbox import devbox_image_tag, ensure_devbox, ensure_devbox_image, work
+from .devbox import devbox_image_tag, ensure_devbox, ensure_devbox_image, open_session, work
 from .doctor import run_doctor
 from .ingress import probe_capability
 from .network import (
@@ -298,6 +298,8 @@ def cmd_up(args: argparse.Namespace) -> int:
             else:
                 next_option = f"Set a provider key, then ./recens work {first}"
         p.complete(done, now, next_option)
+        if app_count == 0:
+            print(f"User guide: {USER_GUIDE_URL}", file=sys.stderr)
         eventlog.emit(
             "action",
             message=done,
@@ -363,10 +365,38 @@ def cmd_app_remove(args: argparse.Namespace) -> int:
         if args.purge and not args.yes:
             raise RecensError("app purge removes test/development databases; pass --yes to confirm")
         podman = Podman()
-        remove_app(paths, manifest, secrets, podman, app["slug"], purge=args.purge)
+        steps = [
+            "Stopping app containers and removing its network",
+            "Removing app images" + (" and purged data" if args.purge else ""),
+        ]
+        p = progress.Progress(
+            steps,
+            past=f"recens app remove {args.slug} started",
+        )
+        p.begin(0)
+
+        def phase(name: str) -> None:
+            if name in ("containers", "network"):
+                _advance(p, 0, "Stopping app containers and removing its network")
+            elif name in ("data", "images"):
+                _advance(
+                    p,
+                    1,
+                    "Removing app images" + (" and purged data" if args.purge else ""),
+                )
+
+        remove_app(
+            paths,
+            manifest,
+            secrets,
+            podman,
+            app["slug"],
+            purge=args.purge,
+            on_phase=phase,
+        )
         message = f"removed {app['slug']}" + (" (purged databases/data)" if args.purge else " (data preserved)")
-        print(message)
-        eventlog.emit("action", message=message)
+        p.complete(message, "Application resources removed", "./recens app list")
+        eventlog.emit("action", message=message, status="ok")
     return 0
 
 
@@ -636,11 +666,20 @@ def cmd_remove(args: argparse.Namespace) -> int:
     paths = _paths(args)
     if paths.in_devbox:
         raise RecensError("run 'recens remove' on the host, not from inside the devbox")
+    purge = bool(args.purge)
     with locked(paths):
         manifest, secrets = _load(paths)
-        if args.purge and not args.yes:
+        if purge and not args.yes:
             raise RecensError("remove --purge deletes volumes, images, and state; pass --yes to confirm")
         podman = Podman()
+        steps = [
+            "Stopping application containers and networks",
+            "Stopping PostgreSQL and devbox",
+            "Removing core networks",
+            "Removing images and purged state" if purge else "Saving preserved state",
+        ]
+        p = progress.Progress(steps, past="recens remove started")
+        p.begin(0)
         for slug, app in list(manifest.get("apps", {}).items()):
             stop_active(manifest, podman, app)
             net = app.get("resources", {}).get("network")
@@ -651,7 +690,7 @@ def cmd_remove(args: argparse.Namespace) -> int:
                 if podman.exists("network", net.get("id", "")):
                     podman.network_rm(net["id"])
                 app["resources"].pop("network", None)
-            if args.purge:
+            if purge:
                 uploads = app.get("resources", {}).get("uploads")
                 if uploads and podman.exists("volume", uploads.get("id", "")):
                     podman.volume_rm(uploads["id"])
@@ -664,16 +703,22 @@ def cmd_remove(args: argparse.Namespace) -> int:
                             and img_labels.get("io.recens-dev.app") == slug
                         ):
                             podman.run(["image", "rm", image_id], check=False)
+
+        p.begin(1)
         core = manifest.setdefault("core", {})
         for key in ("devbox", "postgres"):
             item = core.get("containers", {}).pop(key, None)
             if item and podman.exists("container", item.get("id", "")):
                 podman.rm_container(item["id"])
+
+        p.begin(2)
         for key in ("edge", "devbox"):
             item = core.get("networks", {}).pop(key, None)
             if item and podman.exists("network", item.get("id", "")):
                 podman.network_rm(item["id"])
-        if args.purge:
+
+        p.begin(3)
+        if purge:
             for key in list(core.get("volumes", {}).keys()):
                 item = core["volumes"].pop(key)
                 if podman.exists("volume", item.get("id", "")):
@@ -685,20 +730,16 @@ def cmd_remove(args: argparse.Namespace) -> int:
                     img_labels = podman.image_labels(image_id)
                     if img_labels.get("io.recens-dev.installation") == manifest.get("installation_id"):
                         podman.run(["image", "rm", image_id], check=False)
-            for path in list(paths.snapshots_dir.glob("*")) if paths.snapshots_dir.exists() else []:
-                try:
-                    path.unlink()
-                except OSError:
-                    pass
-            for path in list(paths.generated_dir.glob("*")) if paths.generated_dir.exists() else []:
-                try:
-                    path.unlink()
-                except OSError:
-                    pass
             eventlog.emit("action", message="removed harness resources and purged data", status="ok")
+            p.complete(
+                "Removed harness resources and purged data",
+                "State, event logs, volumes, and harness images are gone",
+                "./recens up",
+            )
             eventlog.disable()
-            if paths.logs_dir.exists():
-                shutil.rmtree(str(paths.logs_dir), ignore_errors=True)
+            for directory in (paths.snapshots_dir, paths.generated_dir, paths.logs_dir):
+                if directory.exists():
+                    shutil.rmtree(str(directory), ignore_errors=True)
             try:
                 paths.manifest_file.unlink()
             except FileNotFoundError:
@@ -707,20 +748,36 @@ def cmd_remove(args: argparse.Namespace) -> int:
                 paths.secrets_file.unlink()
             except FileNotFoundError:
                 pass
-            print("removed harness resources and purged data")
         else:
             save_manifest(paths, manifest)
             message = "removed harness containers/networks; data volumes and images preserved"
-            print(message)
+            p.complete(message, "Containers and networks are gone; state and data were preserved", "./recens up")
             eventlog.emit("action", message=message, status="ok")
+    if purge:
+        try:
+            paths.lock_file.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
+        try:
+            paths.state_dir.rmdir()
+        except OSError:
+            pass
     return 0
-
 
 def cmd_work(args: argparse.Namespace) -> int:
     paths = _paths(args)
     manifest, secrets = _load(paths)
     podman = Podman()
     return work(paths, manifest, secrets, podman, args.slug)
+
+
+def cmd_open(args: argparse.Namespace) -> int:
+    paths = _paths(args)
+    manifest = load_manifest(paths)
+    podman = Podman()
+    return open_session(paths, manifest, podman, args.path)
 
 
 def cmd_version(args: argparse.Namespace) -> int:
@@ -829,6 +886,11 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common(p, suppress=True)
     p.add_argument("--purge", action="store_true", help="also remove volumes, images, and state")
     p.set_defaults(func=cmd_remove)
+
+    p = sub.add_parser("open", help="open opencode in the devbox without an application")
+    _add_common(p, suppress=True)
+    p.add_argument("path", nargs="?", help="optional directory inside the projects root")
+    p.set_defaults(func=cmd_open)
 
     p = sub.add_parser("work", help="open opencode in an application with its development database")
     _add_common(p, suppress=True)

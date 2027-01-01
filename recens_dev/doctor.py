@@ -71,7 +71,7 @@ def run_doctor(paths: Paths) -> Doctor:
     else:
         report.warn(
             "no provider API key in host environment; export OPENROUTER_API_KEY, "
-            "MOONSHOT_API_KEY, or GEMINI_API_KEY before 'recens work'"
+            "MOONSHOT_API_KEY, or GEMINI_API_KEY before 'recens work' or 'recens open'"
         )
 
     try:

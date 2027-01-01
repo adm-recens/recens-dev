@@ -11,8 +11,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from recens_dev import eventlog, leakguard, progress, providers, redaction
-from recens_dev.devbox import _container_has_provider_keys, work
+from recens_dev import USER_GUIDE_URL, eventlog, leakguard, progress, providers, redaction
+from recens_dev.apps import remove_app
+from recens_dev.devbox import _container_has_provider_keys, open_session, work
 from recens_dev.apps import validate_descriptor
 from recens_dev.config import config_paths
 from recens_dev.database import db_names, pg_major
@@ -290,14 +291,103 @@ def main() -> int:
                 assert "no provider API key" in str(exc), str(exc)
             else:
                 raise AssertionError("work should refuse without a provider key")
+            try:
+                open_session(paths, manifest, fake)
+            except RecensError as exc:
+                assert "no provider API key" in str(exc), str(exc)
+            else:
+                raise AssertionError("open should refuse without a provider key")
+            os.environ["OPENROUTER_API_KEY"] = "open-path-test-sentinel"
+            try:
+                open_session(paths, manifest, fake, "/tmp")
+            except RecensError as exc:
+                assert "working directory must be inside the projects root" in str(exc), str(exc)
+            else:
+                raise AssertionError("open should reject paths outside projects root")
+            finally:
+                os.environ.pop("OPENROUTER_API_KEY", None)
         finally:
             for key, value in saved_env.items():
                 os.environ[key] = value
             if saved_in_devbox is not None:
                 os.environ["RECENS_IN_DEVBOX"] = saved_in_devbox
 
+    assert USER_GUIDE_URL.endswith("/docs/user-guide.md")
+
+    # App removal: generated ingress config is always removed; purge also drops
+    # app snapshots and app secrets, while non-purge preserves data/secrets.
+    class RemovalPodman:
+        def exists(self, kind, ref):
+            return False
+
+        def network_disconnect(self, name, container):
+            pass
+
+        def network_rm(self, ref):
+            pass
+
+        def volume_rm(self, ref):
+            pass
+
+        def image_labels(self, ref):
+            return {}
+
+        def exec_capture(self, container, argv, **kwargs):
+            from types import SimpleNamespace
+
+            return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp)
+        paths = config_paths(
+            config=str(base / "config.json"),
+            state=str(base / "state"),
+            projects_root=str(base / "projects"),
+        )
+        paths.ensure_state_dirs()
+
+        def make_state():
+            snapshot = paths.snapshots_dir / "demo-pre.dump"
+            snapshot.write_bytes(b"dump")
+            generated = paths.generated_dir / "ingress-demo.conf"
+            generated.write_text("conf\n", encoding="utf-8")
+            manifest = {
+                "installation_id": "inst",
+                "core": {"containers": {"postgres": {"id": "pg"}}},
+                "apps": {
+                    "demo": {
+                        "slug": "demo",
+                        "db": {
+                            "dev_name": "recens_demo_dev",
+                            "dev_role": "recens_demo_dev",
+                            "test_name": "recens_demo_test",
+                            "test_role": "recens_demo_test",
+                        },
+                        "iterations": {},
+                        "resources": {},
+                    }
+                },
+            }
+            secrets = {"schema": 1, "installation_id": "inst", "postgres_password": "pw", "apps": {"demo": {"dev_password": "x", "test_password": "y"}}}
+            return manifest, secrets, snapshot, generated
+
+        fake_remove = RemovalPodman()
+        manifest, secrets, snapshot, generated = make_state()
+        remove_app(paths, manifest, secrets, fake_remove, "demo", purge=False)
+        assert not generated.exists(), "generated ingress config survived app remove"
+        assert snapshot.exists(), "non-purge removed app snapshots"
+        assert "demo" in secrets["apps"], "non-purge removed app secrets"
+        assert "demo" not in manifest["apps"]
+
+        manifest, secrets, snapshot, generated = make_state()
+        remove_app(paths, manifest, secrets, fake_remove, "demo", purge=True)
+        assert not generated.exists(), "purge left generated ingress config"
+        assert not snapshot.exists(), "purge left app snapshot"
+        assert "demo" not in secrets["apps"], "purge left app secrets"
+        assert "demo" not in manifest["apps"]
+
     from recens_dev import __version__
-    assert __version__ == "0.1.1", __version__
+    assert __version__ == "0.1.2", __version__
 
     print("unit checks passed")
     return 0

@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from . import leakguard
 from .config import Paths
@@ -16,6 +16,7 @@ from .state import (
     labels,
     resource_name,
     save_manifest,
+    save_secrets,
 )
 from .util import RecensError, read_json
 
@@ -249,17 +250,24 @@ def remove_app(
     slug: str,
     *,
     purge: bool = False,
+    on_phase: Optional[Callable[[str], None]] = None,
 ) -> None:
+    def phase(name: str) -> None:
+        if on_phase:
+            on_phase(name)
+
     app = get_app(manifest, slug)
     if app.get("pending"):
         raise RecensError(
             f"{slug} has an unfinished deployment; run 'recens up' or 'recens deploy {slug}' to recover first"
         )
+    phase("containers")
     resources = app.get("resources") or {}
     for key in ("ingress", "testbox"):
         item = resources.get(key)
         if item and podman.exists("container", item.get("id", "")):
             podman.rm_container(item["id"])
+    phase("network")
     net = resources.get("network")
     if net:
         pg_id = manifest.get("core", {}).get("containers", {}).get("postgres", {}).get("id")
@@ -268,13 +276,25 @@ def remove_app(
         if podman.exists("network", net.get("id", "")):
             podman.network_rm(net["id"])
     if purge:
+        phase("data")
         db = app.get("db") or db_names(slug)
         app["db"] = db
         drop_app_databases(manifest, app, podman)
         uploads = resources.get("uploads")
-        if uploads:
-            if podman.exists("volume", uploads.get("id", "")):
-                podman.volume_rm(uploads["id"])
+        if uploads and podman.exists("volume", uploads.get("id", "")):
+            podman.volume_rm(uploads["id"])
+        for snapshot in (
+            paths.snapshots_dir.glob(f"{slug}-*.dump")
+            if paths.snapshots_dir.exists()
+            else []
+        ):
+            try:
+                snapshot.unlink()
+            except OSError:
+                pass
+        if secrets.get("apps", {}).pop(slug, None) is not None:
+            save_secrets(paths, secrets)
+    phase("images")
     for record in app.get("iterations", {}).values():
         image_id = record.get("image_id")
         if image_id:
@@ -284,5 +304,12 @@ def remove_app(
                 and img_labels.get("io.recens-dev.app") == slug
             ):
                 podman.run(["image", "rm", image_id], check=False)
+    ingress_config = paths.generated_dir / f"ingress-{slug}.conf"
+    try:
+        ingress_config.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        pass
     manifest.get("apps", {}).pop(slug, None)
     save_manifest(paths, manifest)

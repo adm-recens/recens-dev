@@ -75,8 +75,9 @@ harness.
   rotation; `recens history` reads it.
 - Provider keys are host-environment only (`OPENROUTER_API_KEY`,
   `MOONSHOT_API_KEY`, `GEMINI_API_KEY`), forwarded by variable name only for a
-  `recens work` session; never persisted, logged, or passed to builds/testboxes.
-  Build/deploy guards refuse leaked keys; `work`/`doctor` scan projects by path.
+  `recens work`/`recens open` session; never persisted, logged, or passed to
+  builds/testboxes. Build/deploy guards refuse leaked keys; `work`/`open` and
+  `doctor` scan projects by path.
 - opencode uses the provider default model (no fixed model in config) and loads
   a baked global harness-rules file in every project. The rules require explicit
   user confirmation before commit, a meaningful commit message, never pushing,
@@ -145,11 +146,14 @@ and unowned state. Do not repeat these:
 
 Implementation exists in this directory:
 
-- `recens` CLI (Python 3 standard library, version `0.1.1`) with `up`, `status`,
+- `recens` CLI (Python 3 standard library, version `0.1.2`) with `up`, `status`,
   `doctor`, `history`, `app`, `build`, `deploy`, `test`, `rollback`, `db`,
-  `logs`, `prune`, `remove`, and `work`.
+  `logs`, `prune`, `remove`, `work`, and `open`.
 - 3-line progress display, JSONL event log with redaction/rotation, and
-  `history` command; `up` resumes stored state after host reboot.
+  `history` command; `up` resumes stored state after host reboot and prints the
+  user guide link after initial setup.
+- `recens open [PATH]` opens opencode without an application; `app remove
+  --purge` and `remove --purge` clean app/state artifacts consistently.
 - Host-env-only provider keys for OpenRouter/Moonshot/Gemini with session-only
   forwarding, build/deploy leak guards, post-`work`/`doctor` project scans, and
   baked global harness rules for every opencode project.

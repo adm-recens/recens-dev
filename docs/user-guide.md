@@ -61,7 +61,8 @@ Requirements:
 The harness intentionally does **not** install Podman or host packages. If a
 prerequisite is missing, `recens doctor` reports it with guidance.
 
-Clone or copy the repository and run the CLI from anywhere:
+Clone the repository and run the CLI from the checkout (or put `recens` on your
+`PATH` / create a convenient alias):
 
 ```bash
 git clone https://github.com/adm-recens/recens-dev.git
@@ -72,10 +73,110 @@ cd recens-dev
 No daemon, Compose, registry, or system service is installed. State and
 configuration live outside the checkout.
 
+### Find your LAN address
+
+`192.168.1.50` in examples is only a placeholder. Use the IPv4 address assigned
+to your host's real LAN interface (Wi-Fi/Ethernet), not loopback, Docker,
+Podman, or VM bridge addresses:
+
+```bash
+ip -4 -o addr show scope global
+# or the default-route source address:
+ip -4 route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}'
+```
+
+Choose the address your phone or another LAN device can reach, for example
+`192.168.1.50` on your own network. Pass it explicitly the first time:
+
+```bash
+LAN_IP=192.168.1.50   # replace with your host's LAN IPv4
+./recens up --lan-address "$LAN_IP"
+```
+
+`up` saves the address in config and later commands reuse it. If DHCP changes
+the address, rerun `./recens up --lan-address <new-ip>` (or reserve the address
+for the host in your router). `./recens status` prints the active LAN address.
+If you do not pass `--lan-address` and only one unambiguous address exists,
+`up` can auto-detect it; explicit is recommended for the first run.
+
+### Create the projects root and working directory
+
+Projects must live under the configured projects root, default `~/Projects`.
+The harness does not create project source files for you:
+
+```bash
+mkdir -p ~/Projects/myapp
+```
+
+To use a different root, create it and set `projects_root` in
+`~/.config/recens-dev/config.json` before the first `up` (or pass
+`--projects-root /path/to/projects` consistently on commands), then run
+`./recens up`.
+
+An application directory needs a `recens.json` descriptor and a `Containerfile`
+(or Dockerfile) with a `runtime` target. The quickest way to try the loop is to
+copy the fixture from the checkout:
+
+```bash
+cp -r examples/sampleapp ~/Projects/myapp
+```
+
+If you copy the fixture, either keep the slug `sampleapp` or edit the
+directory's `recens.json` slug and rebuild/re-register accordingly. To start
+from scratch, create `recens.json` (see §5) and your `Containerfile`/application
+files in the directory.
+
+### Configure provider API keys
+
+The harness supports three providers for opencode. A key is only needed for
+`recens work` / `recens open`; `up`, `build`, `deploy`, `test`, `db`, and
+`prune` do not use provider keys. You need **one or more** of these variables in
+the **host environment**:
+
+| Provider | Environment variable |
+|---|---|
+| OpenRouter | `OPENROUTER_API_KEY` |
+| Moonshot | `MOONSHOT_API_KEY` |
+| Google Gemini | `GEMINI_API_KEY` |
+
+Set the key for the current host shell session using your shell's export
+command. A safer form avoids echoing the key or putting it in shell history:
+
+```bash
+read -rsp "OpenRouter API key: " OPENROUTER_API_KEY
+echo
+export OPENROUTER_API_KEY
+```
+
+Or, if you prefer plain assignment for a session (note that shells may save
+this command in history):
+
+```bash
+export GEMINI_API_KEY="your-key-here"
+# or: export MOONSHOT_API_KEY="your-key-here"
+```
+
+Exporting once in a shell session makes the key available to every project
+session started from that shell (`recens work <any-app>` or `recens open`); it is
+not configured per application. Keys are not persisted by the harness and are
+not written to config, state, logs, images, project files, or `.env` files. If
+you choose to persist a key yourself, use your shell profile or a secret
+manager with appropriate file permissions; do not commit a profile or `.env`
+containing keys. `./recens doctor` verifies which provider variables are
+present by name only and never prints their values. If you use a new shell or
+reboot, export the key again unless you persisted it. Never pass keys as CLI
+flags to `recens`.
+
+Model selection is separate from authentication: no fixed default model is
+configured in the devbox, so opencode uses the provider/configured default and
+you can change models freely with `/models`.
+
 ## 3. Start the harness: `recens up`
 
 ```bash
-./recens up --lan-address 192.168.1.50
+# Use your host's LAN IPv4, not the placeholder example.
+LAN_IP=192.168.1.50   # replace with your host's LAN IPv4
+./recens up --lan-address "$LAN_IP"
 ```
 
 What `up` does:
@@ -98,6 +199,11 @@ is redirected, each step transition is printed plainly and the final 3-line
 block is shown. On failure the block stays at the failed step with a recovery
 command, followed by the redacted error detail. The full history, including
 every Podman call and timing, is in the event log (see `recens history` below).
+
+On a first-time installation with no apps registered, the final `Next` line is
+`./recens app add <path>` and the user guide link is printed beneath the block
+so you can continue with:
+https://github.com/adm-recens/recens-dev/blob/main/docs/user-guide.md
 
 `up` is idempotent. If the devbox image tag changes because the checkout
 changed, `up` rebuilds it and recreates the devbox container while keeping the
@@ -138,15 +244,18 @@ unless a base layer is missing.
 ## 4. Firewall, LAN address, and external access
 
 The harness never changes the host firewall. It reports the necessary native
-rule in `doctor` (run it on the host for the best result). Examples:
+rule in `doctor` (run it on the host for the best result). Replace `<port>` with
+the app's host port from `./recens status` (18081 is an example) and
+`<lan-cidr>` with your LAN subnet, for example `192.168.1.0/24`. Prefer rules
+scoped to the LAN and the app port:
 
 ```bash
-# firewalld
-sudo firewall-cmd --permanent --add-port=18081/tcp
+# firewalld (scoped rich rule; replace placeholders)
+sudo firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="<lan-cidr>" port port="<port>" protocol="tcp" accept'
 sudo firewall-cmd --reload
 
-# ufw
-sudo ufw allow from 192.168.1.0/24 to any port 18081 proto tcp
+# ufw (replace placeholders)
+sudo ufw allow from <lan-cidr> to any port <port> proto tcp
 ```
 
 Only the application's declared host port should be opened. Do not open the
@@ -169,6 +278,27 @@ fails, see [Troubleshooting](#troubleshooting).
 An application needs a project directory inside the configured projects root
 (default `~/Projects`) with a `recens.json` descriptor and a `Containerfile`
 or Dockerfile containing a `runtime` build target.
+
+Create the directory first (the harness does not scaffold source for you):
+
+```bash
+mkdir -p ~/Projects/myapp
+# Quick start using the bundled fixture:
+cp -r examples/sampleapp ~/Projects/myapp
+```
+
+A project directory looks like:
+
+```text
+~/Projects/myapp/
+  recens.json      # application descriptor
+  Containerfile    # runtime build target
+  ...              # application source
+```
+
+If you copied `examples/sampleapp` and want your own slug, edit `recens.json`
+in that directory. Then register the directory; `app add` only validates and
+records an existing project.
 
 Minimal descriptor:
 
@@ -250,7 +380,9 @@ installation/app/iteration, and records:
 - database schema revision;
 - timestamp, descriptor snapshot, and status.
 
-Images stay in the host's rootless image store; there is no registry.
+Images stay in the host's rootless image store; there is no registry. Like
+`up`, build/deploy/test/rollback/db operations show the 3-line `Done / Now /
+Next` progress block and write full step/command detail to the event log.
 
 ### Deploy retained data
 
@@ -324,8 +456,10 @@ smoke command.
 
 `status` reports recorded/container state and URLs; it does not perform an HTTP
 health request. Inside the devbox it also prints `devbox_url` using
-`host.containers.internal` for browser/MCP access. `doctor` is a read-only
-prerequisite and configuration check. Use `./recens deploy myapp` or
+`host.containers.internal` for browser/MCP access. `doctor` checks
+prerequisites, provider-key presence by name, project leak scans, and state
+permissions; it makes no config/resource changes but appends its own invocation
+to the event log when state exists. Use `./recens deploy myapp` or
 `curl http://127.0.0.1:<port><health>` for health, or `logs` for app failures.
 
 ## 7. Daily loop
@@ -353,7 +487,7 @@ The devbox image contains opencode, Git, Python, Chromium, `podman-remote`, the
 - the host projects root at `/projects` (read-write);
 - the harness state and config at their host paths;
 - the host rootless Podman socket at `/run/podman/podman.sock`;
-- a persistent home volume for opencode auth/cache.
+- a persistent home volume for opencode config/cache/session data.
 
 It does not mount your host home directory. The container runs with the host
 UID/GID and uses `keep-id` mapping. The socket gives it the host user's
@@ -361,7 +495,7 @@ rootless-container authority; see [security.md](security.md).
 
 ### Open the devbox
 
-From the host:
+With an application and its development database:
 
 ```bash
 ./recens work myapp
@@ -370,7 +504,22 @@ From the host:
 `work` ensures the app's development database exists, sets `DATABASE_URL` to
 that database, and runs opencode in the project directory inside the devbox.
 From inside the devbox, `recens work myapp` sets the same environment and runs
-opencode directly in `/projects/<app-path>`.
+opencode directly in `/projects/<app-path>` when provider keys were placed in
+that environment.
+
+Without an application or a working directory:
+
+```bash
+./recens open
+# or open a directory under the projects root:
+./recens open myapp
+```
+
+`open` starts opencode in the devbox without a registered app and without
+`DATABASE_URL`. With no argument it uses `/projects` (the projects root); an
+optional path must resolve inside the projects root. It uses the same
+host-environment-only provider key forwarding and post-session leak scan as
+`work`.
 
 To get a shell in the devbox:
 
@@ -379,35 +528,43 @@ podman ps --filter label=io.recens-dev.kind=devbox
 podman exec -it <devbox-container> bash
 ```
 
+Provider keys are not forwarded into a plain shell. To run opencode with keys
+from a shell, use `./recens work <slug>` or `./recens open` from the host, or
+manually pass only the required variable name from the host, e.g.
+`podman exec -it --env OPENROUTER_API_KEY <devbox-container> opencode` (this
+bypasses harness logging and leak scanning; prefer `recens open`).
+
 ### Provider keys, models, and harness rules
 
 No provider API key is baked into the image or stored by the harness. Only three
-providers are supported: OpenRouter, Moonshot, and Google Gemini. Export one or
-more in the **host environment** before `recens work`:
+providers are supported: OpenRouter, Moonshot, and Google Gemini. See
+[Configure provider API keys](#configure-provider-api-keys) for exact export and
+persistence instructions. In short: export one or more in the **host
+environment** once per shell session, and `recens work` or `recens open` reuse
+them for any project:
 
 ```bash
-export OPENROUTER_API_KEY=...
-export MOONSHOT_API_KEY=...
-export GEMINI_API_KEY=...
+read -rsp "OpenRouter API key: " OPENROUTER_API_KEY && echo
+export OPENROUTER_API_KEY
 ./recens work myapp
 ```
 
-- `recens work` checks that at least one key is present and forwards only the
-  present variable names into that opencode session; values stay in the host
-  process environment. They are not written to config, state, logs, devbox
-  config, images, or project files.
+- `recens work` and `recens open` check that at least one key is present and
+  forward only the present variable names into that opencode session; values
+  stay in the host process environment. They are not written to config, state,
+  logs, devbox config, images, or project files.
 - `up` never reads or copies provider keys. All build, deploy, test, and other
   Podman commands strip them from child environments; testboxes never receive
-  them. `recens work` running inside the devbox cannot see host keys; run it on
-  the host.
-- If no key is present, `work` exits with the export instruction instead of
-  opening opencode. `doctor` reports which providers are present by name only
-  and never prints values.
+  them. `recens work`/`open` running inside the devbox cannot see host keys;
+  run them on the host.
+- If no key is present, `work`/`open` exit with the export instruction instead
+  of opening opencode. `doctor` reports which providers are present by name
+  only and never prints values.
 - A key exists only for the duration of that session; rebooting or not exporting
   it later means it is gone. The harness does not edit shell profiles.
 - Before building, the harness refuses a build context or descriptor containing
-  a present key value or a recognized provider-key pattern. After `work` and
-  during `doctor`, project files are scanned and leaks are reported by path
+  a present key value or a recognized provider-key pattern. After `work`/`open`
+  and during `doctor`, project files are scanned and leaks are reported by path
   (rotate the key if it was committed or pushed).
 - No fixed default model is configured in the devbox. opencode uses the
   provider/configured default; pick or change models freely with `/models`.
@@ -441,7 +598,7 @@ http://host.containers.internal:<host-port>/<health-or-app-path>
 For example, when `status` (run inside the devbox) shows
 
 ```text
-app sampleapp: ... url=http://192.168.1.50:18081 ... devbox_url=http://host.containers.internal:18081
+app sampleapp: ... url=http://<host-lan-ip>:18081 ... devbox_url=http://host.containers.internal:18081
 ```
 
 the opencode chromium MCP can navigate to the `devbox_url` and take
@@ -461,10 +618,12 @@ interactive browser is not included by default.
 
 One shared PostgreSQL 17 container runs rootless. It has **no host-published
 port** and joins the devbox network plus each application's internal network.
-Each application gets:
+Each application gets (for slug `myapp`):
 
-- `<db>_dev` / `<db>_dev` role available on the devbox network;
-- `<db>_test` / `<db>_test` role available only on the app network;
+- `recens_myapp_dev` database and `recens_myapp_dev` role, available on the
+  devbox network;
+- `recens_myapp_test` database and `recens_myapp_test` role, available only on
+  the app network;
 - roles can log in but cannot create databases or roles; each role owns its
   own database; public connect is revoked.
 
@@ -483,7 +642,7 @@ exec` for administration. Do not expose the PostgreSQL container on the network.
   to the given file. It is safe while the testbox is running.
 - `reset` requires `--yes`, stops the active testbox, drops and recreates the
   test database, runs the current (or latest built) iteration's migrate and seed
-  commands, and restarts the current testbox through `up` reconciliation.
+  commands, and reconciles/restarts the current testbox.
 - `restore` requires `--yes`, stops the active testbox, restores the dump,
   recreates the test database, and restarts the current testbox.
 - Automatic deploy/rollback snapshots and manual snapshots are pruned to the
@@ -576,12 +735,13 @@ when LAN is enabled, otherwise `http://127.0.0.1:<port>`.
 ./recens app remove myapp --purge --yes
 ```
 
-- Without `--purge`: stops/removes the testbox and ingress, disconnects and
-  removes the app network, and removes that app's recorded iteration images. Its
-  databases, uploads volume, and state data are preserved. The app registration
-  is removed.
-- With `--purge` and `--yes`: additionally drops the app's dev/test databases
-  and removes its uploads volume. Test data is gone.
+- `app remove` always removes the testbox/ingress containers, app network,
+  recorded iteration images, and derived generated ingress config. Its
+  databases, uploads volume, snapshots, and app credentials in `secrets.json`
+  are preserved by default. The app registration is removed.
+- With `--purge` and `--yes`: additionally drops the app's dev/test databases,
+  removes its uploads volume, deletes `<state>/snapshots/<slug>-*.dump`, and
+  removes the app's entry from `secrets.json`. Test data is gone.
 - Other apps, the devbox, PostgreSQL, and unrelated resources are untouched.
 - Project source directories are never touched.
 
@@ -596,12 +756,15 @@ Run on the host, not inside the devbox:
 
 - `remove` stops/removes containers and networks for the devbox, PostgreSQL, and
   apps, and clears those container/network records. It preserves volumes,
-  images, app registrations, snapshots, config, and secrets. A later `up`
-  recreates the containers and reattaches the existing data volumes.
+  images, app registrations, snapshots, config, secrets, and event logs. A later
+  `up` recreates the containers and reattaches the existing data volumes.
 - `remove --purge --yes` additionally removes recorded volumes (including
   PostgreSQL data and devbox home), harness-owned images, snapshots, generated
-  configs, the manifest, and secrets. It leaves the config file and pinned base
-  images, and never touches unrelated containers/volumes/images.
+  configs, event logs, the manifest, and secrets, and cleans the state
+  directories. It leaves the config file and pinned base images, and never
+  touches unrelated containers/volumes/images.
+- Both commands show the 3-line progress display and log their steps; global
+  purge deletes the event log as part of purged state.
 - Destructive purge commands require `--yes`. Review what will be removed first
   (`status`, `app list`, `prune` without `--yes`).
 
@@ -621,7 +784,8 @@ Default locations (XDG overridable, or CLI flags):
 ```
 
 - The repository is never used for state, generated config, or secrets.
-- State directory is mode `0700`; secrets and snapshots are `0600`.
+- State directory is mode `0700`; secrets, snapshots, and event logs are `0600`
+  (logs directory `0700`).
 - `--config`, `--state`, `--projects-root`, and `--lan-address` (or environment
   variables) override paths/address for custom setups.
 - The manifest records database names/roles, but not passwords.
@@ -678,10 +842,11 @@ outcome of the command.
   commands. Substitute application secrets at deploy time via your app's normal
   mechanism; do not put them in `recens.json`.
 - Provider keys: host environment only, forwarded by name into one `recens work`
-  session; stripped from builds/deploys/tests/testboxes; never persisted.
-  Build/deploy guards refuse detected key material; `work` and `doctor` scan
-  projects and warn by path. The agent itself still runs with the key in process
-  memory, so rotate immediately if a leak is ever written or pushed.
+  or `recens open` session; stripped from builds/deploys/tests/testboxes; never
+  persisted. Build/deploy guards refuse detected key material; `work`/`open` and
+  `doctor` scan projects and warn by path. The agent itself still runs with the
+  key in process memory, so rotate immediately if a leak is ever written or
+  pushed.
 - See [security.md](security.md) for detail.
 
 ## 14. Verification and development
@@ -692,6 +857,8 @@ Run the checks on a host with rootless Podman:
 python3 tests/unit.py
 ./recens doctor
 python3 tests/integration.py --lan-address <host-lan-ip>
+# When run from a container with a host Podman socket, pass a host-visible root:
+# python3 tests/integration.py --root <host-visible-dir> --lan-address <host-lan-ip>
 ```
 
 `tests/integration.py` creates a temporary installation and cleans it up. It:
@@ -705,10 +872,12 @@ python3 tests/integration.py --lan-address <host-lan-ip>
 - verifies test-role/dev-database/cross-app database denial;
 - forces a failing deployment and verifies previous image + snapshot restore;
 - builds extra iterations, previews/prunes, and checks other apps' images stay;
-- verifies the 3-line progress output and event log/history, including redacted
-  sentinel provider keys and leak-scan/build refusal;
-- removes an app, removes core resources while preserving data, verifies an
-  unrelated container survives, then purges (including event logs).
+- verifies the 3-line progress output, guide link, and event log/history,
+  including redacted sentinel provider keys and leak-scan/build refusal;
+- checks `work`/`open` no-key preflight, app purge cleanup (snapshots, generated
+  config, secrets), removes an app, removes core resources while preserving
+  data, verifies an unrelated container survives, then purges (including event
+  logs/state directories).
 
 The integration test expects a real rootless Podman server and does not use
 mocks. External LAN access from a separate phone/device must be checked
@@ -725,7 +894,7 @@ substitute for firewall verification.
 | `LAN health failed` / phone cannot connect | Check `status` URL and port; check host firewall rule (`doctor`); verify direct vs ingress mode; verify the LAN address still exists. |
 | `network capability has not been probed` | Run `./recens up` (or `up --reprobe`). |
 | `app add` fails with port in use | Choose a free port in `lan.port`, or let the harness allocate; run `up` once so the probe image exists. |
-| `project must live under the projects root` | Pass a path under the configured projects root or use a relative app directory. |
+| `project must live under the projects root` | Create the directory inside `~/Projects` (or your configured root) and pass its path or relative name. |
 | `descriptor ...` errors | Validate `recens.json` against [reference.md](reference.md); fix the field before re-running. |
 | `runtime user must not be root` | Set `runtime.user` to a non-root user (for example `1000:1000`) and ensure the image runs as that user. |
 | `health check failed` | Run `./recens logs <slug>` and `./recens deploy <slug>`; check the health path/port, migrations, DB URL, and app logs. A failed deploy automatically rolls back. |
@@ -733,7 +902,8 @@ substitute for firewall verification.
 | `secrets ... missing` | Restore `secrets.json` from backup; do not regenerate passwords for an existing PostgreSQL volume. |
 | `PostgreSQL data volume is major ...` | The pinned PG major changed against an existing volume. Back up, create a new volume, and restore explicitly. |
 | `remove` inside devbox errors | Run `remove` / `remove --purge` on the host, not inside the devbox. |
-| `opencode` asks for auth / `work` says no provider key | Export `OPENROUTER_API_KEY`, `MOONSHOT_API_KEY`, or `GEMINI_API_KEY` in the host environment and run `./recens work <slug>` from the host; see the devbox section. |
+| `opencode` asks for auth / `work` or `open` says no provider key | Follow [Configure provider API keys](#configure-provider-api-keys): export `OPENROUTER_API_KEY`, `MOONSHOT_API_KEY`, or `GEMINI_API_KEY` in the host environment and run from the host. |
+| Cannot connect from phone / wrong LAN address | Run `ip -4 -o addr show scope global`, pass `./recens up --lan-address <host-lan-ip>`, verify the address is assigned and reachable, and open only the app port in the firewall. |
 | `secret scan detected provider key material` | Remove the file/content, do not commit it, and rotate the key if it was committed or pushed. `./recens history` shows the command; `./recens doctor` scans registered project trees. |
 | Need to see what `recens` did or why it failed | Run `./recens history --limit 50` (or `--json`); logs are under `<state>/logs/`. |
 | `work` cannot find app | Run `./recens app add` and `./recens up` first; app must be registered and devbox running. |
@@ -743,6 +913,8 @@ substitute for firewall verification.
 
 - Linux with rootless Podman is the supported/verified target; macOS and Windows
   are not claimed.
+- Containers do not auto-start after a host reboot; run `./recens up` to resume
+  the stored installation.
 - HTTP only for the development loop; no TLS termination, public DNS, or shared
   production ingress in the harness.
 - One active testbox per application; no parallel/zero-downtime deployments.

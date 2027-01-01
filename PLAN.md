@@ -256,6 +256,8 @@ Working command set:
 - `remove`: stop and remove harness resources; data removal requires a separate
   explicit purge.
 - `work <app>`: open opencode inside the devbox with the app development database.
+- `open [PATH]`: open opencode inside the devbox without an application or
+  working directory (default projects root).
 
 No command silently changes credentials, application registrations, LAN
 binding, or source. Destructive data operations require a preview and explicit
@@ -411,10 +413,10 @@ Required cases:
   log in state (`recens history`). Containers do not auto-start after reboot;
   `up` resumes stored installation state and data.
 - Provider keys are host-environment only for OpenRouter, Moonshot, and Gemini,
-  forwarded by variable name only into a `recens work` session, never persisted
-  or passed to builds/testboxes. Leak guards scan build contexts/descriptors and
-  refuse key material; `work`/`doctor` scan project files by path. Opencode uses
-  the provider default model and loads baked global harness rules in every
-  project. The rules require explicit confirmation before commits, meaningful
-  commit messages, never pushing, and reporting leaks/failed migrations instead
-  of bypassing safeguards.
+  forwarded by variable name only into a `recens work`/`recens open` session,
+  never persisted or passed to builds/testboxes. Leak guards scan build
+  contexts/descriptors and refuse key material; `work`/`open`/`doctor` scan
+  project files by path. Opencode uses the provider default model and loads
+  baked global harness rules in every project. The rules require explicit
+  confirmation before commits, meaningful commit messages, never pushing, and
+  reporting leaks/failed migrations instead of bypassing safeguards.
