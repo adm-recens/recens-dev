@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import base64
 import importlib.util
 import io
 import json
 import os
+import socket
+import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -18,6 +22,21 @@ from recens_dev.apps import validate_descriptor
 from recens_dev.config import config_paths
 from recens_dev.database import db_names, pg_major
 from recens_dev.ingress import nginx_config
+from recens_dev.launcher import (
+    LAUNCHER_CREATED,
+    LAUNCHER_FOREIGN,
+    LAUNCHER_UNCHANGED,
+    ensure_launcher,
+    launcher_path,
+)
+from recens_dev.session_helper import (
+    SessionHelper,
+    _parse_gnome_copied,
+    _parse_uri_list,
+    _text_paths,
+    import_files,
+    sanitize_filename,
+)
 from recens_dev.state import labels, new_installation_id, new_manifest
 from recens_dev.util import RecensError, mask_url, run
 
@@ -235,8 +254,11 @@ def main() -> int:
             "/opt/opencode/node_modules/superpowers/skills",
         ):
             assert managed in migrated["skills"]
-        assert len(migrated["plugin"]) == 3
+        assert len(migrated["plugin"]) == 4
         assert "/opt/opencode/plugins/caveman.js" in migrated["plugin"]
+        assert "/opt/opencode/plugins/harness-approval.js" in migrated["plugin"]
+        assert migrated["permission"]["edit"]["*"] == "ask"
+        assert migrated["permission"]["bash"]["*"] == "ask"
         assert "/opt/opencode/harness-rules.md" in migrated["instructions"]
         assert "/custom.md" in migrated["instructions"]
         user.write_text(json.dumps({"model": "google/custom-model"}), encoding="utf-8")
@@ -247,7 +269,7 @@ def main() -> int:
         assert "model" not in seed_config
         assert seed_config.get("default_agent") == "plan"
         assert "plugins" not in seed_config
-        assert len(seed_config["plugin"]) == 3
+        assert len(seed_config["plugin"]) == 4
         assert "/opt/opencode/harness-rules.md" in seed_config["instructions"]
         assert len(seed_config["skills"]) == 4
         # Existing explicit default_agent choice is preserved; missing gets plan.
@@ -260,7 +282,7 @@ def main() -> int:
         defaulted = json.loads(user.read_text(encoding="utf-8"))
         assert defaulted["default_agent"] == "plan"
         assert len(defaulted["skills"]) == 4
-        assert len(defaulted["plugin"]) == 3
+        assert len(defaulted["plugin"]) == 4
         # Legacy plugins key and custom entries are normalized/preserved.
         user.write_text(
             json.dumps(
@@ -280,7 +302,7 @@ def main() -> int:
         assert "plugins" not in normalized
         assert "/custom/legacy-plugin.js" in normalized["plugin"]
         assert "/custom/plugin.js" in normalized["plugin"]
-        assert len(normalized["plugin"]) == 5
+        assert len(normalized["plugin"]) == 6
         assert "/custom/skill" in normalized["skills"]["paths"]
         assert len(normalized["skills"]["paths"]) == 5
         assert normalized["skills"]["urls"] == ["https://example.invalid/skills.json"]
@@ -292,7 +314,7 @@ def main() -> int:
         module.migrate(user, seed)
         only_legacy = json.loads(user.read_text(encoding="utf-8"))
         assert "plugins" not in only_legacy
-        assert len(only_legacy["plugin"]) == 3
+        assert len(only_legacy["plugin"]) == 4
 
     # Descriptor rejects secret material when a provider key is present in the host env.
     secret_value = "fake-openrouter-sentinel-789"
@@ -342,11 +364,14 @@ def main() -> int:
         fake.inspect = lambda kind, ref: {"Config": {"Env": ["PORT=3000"]}}
         assert not _container_has_provider_keys(fake, "devbox")
         manifest = {
+            "installation_id": "test-install",
             "apps": {"demo": {"slug": "demo", "path": "demo"}},
             "core": {"containers": {"devbox": {"id": "devbox"}}},
         }
         saved_env = {key: os.environ.pop(key) for key in providers.PROVIDER_ENV_VARS if key in os.environ}
         saved_in_devbox = os.environ.pop("RECENS_IN_DEVBOX", None)
+        saved_session_root = os.environ.get("RECENS_SESSION_ROOT")
+        os.environ["RECENS_SESSION_ROOT"] = str(Path(tmp) / "sessions")
         try:
             try:
                 work(paths, manifest, {"apps": {}}, fake, "demo")
@@ -369,10 +394,25 @@ def main() -> int:
                 else:
                     raise AssertionError("open should reject paths outside projects root")
                 model = "openrouter/deepseek/deepseek-v4.1-flash-1214"
-                assert open_session(paths, manifest, fake, model=model) == 0
-                assert fake.args[-3:] == ["opencode", "--model", model], fake.args
-                assert "--env" in fake.args and "OPENROUTER_API_KEY" in fake.args
-                assert fake.kwargs.get("env", {}).get("OPENROUTER_API_KEY") == "open-path-test-sentinel"
+                projects_root_dir = str(Path(tmp) / "projects")
+                os.makedirs(projects_root_dir, exist_ok=True)
+                saved_cwd = os.getcwd()
+                try:
+                    try:
+                        open_session(paths, manifest, fake, model=model)
+                    except RecensError as exc:
+                        assert "current working directory must be inside the projects root" in str(exc), str(exc)
+                    else:
+                        raise AssertionError("open should reject cwd outside projects root")
+                    os.chdir(projects_root_dir)
+                    assert open_session(paths, manifest, fake, model=model) == 0
+                    assert fake.args[-3:] == ["opencode", "--model", model], fake.args
+                    assert "--env" in fake.args and "OPENROUTER_API_KEY" in fake.args
+                    assert fake.kwargs.get("env", {}).get("OPENROUTER_API_KEY") == "open-path-test-sentinel"
+                    assert "--workdir" in fake.args
+                    assert fake.args[fake.args.index("--workdir") + 1] == "/projects"
+                finally:
+                    os.chdir(saved_cwd)
             finally:
                 os.environ.pop("OPENROUTER_API_KEY", None)
         finally:
@@ -380,6 +420,10 @@ def main() -> int:
                 os.environ[key] = value
             if saved_in_devbox is not None:
                 os.environ["RECENS_IN_DEVBOX"] = saved_in_devbox
+            if saved_session_root is None:
+                os.environ.pop("RECENS_SESSION_ROOT", None)
+            else:
+                os.environ["RECENS_SESSION_ROOT"] = saved_session_root
 
     assert USER_GUIDE_URL.endswith("/docs/user-guide.md")
 
@@ -454,6 +498,187 @@ def main() -> int:
         assert not snapshot.exists(), "purge left app snapshot"
         assert "demo" not in secrets["apps"], "purge left app secrets"
         assert "demo" not in manifest["apps"]
+
+    # Launcher creation is idempotent, symlink-safe, and never overwrites foreign paths.
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp)
+        old_launcher_dir = os.environ.get("RECENS_LAUNCHER_DIR")
+        os.environ["RECENS_LAUNCHER_DIR"] = str(base / "bin")
+        try:
+            assert ensure_launcher() == LAUNCHER_CREATED
+            link = launcher_path()
+            assert link.is_symlink()
+            assert link.resolve() == (ROOT / "recens").resolve()
+            assert ensure_launcher() == LAUNCHER_UNCHANGED
+            link.unlink()
+            link.write_text("foreign\n", encoding="utf-8")
+            assert ensure_launcher() == LAUNCHER_FOREIGN
+            assert link.read_text(encoding="utf-8") == "foreign\n"
+            link.unlink()
+            link.symlink_to("/tmp/not-recens")
+            assert ensure_launcher() == LAUNCHER_FOREIGN
+            assert link.is_symlink()
+            link.unlink()
+            assert ensure_launcher() == LAUNCHER_CREATED
+            proc = subprocess.run(
+                [str(link), "--version"],
+                cwd=str(base),
+                capture_output=True,
+                text=True,
+            )
+            assert proc.returncode == 0, proc.stderr
+            assert "recens-dev" in proc.stdout
+        finally:
+            if old_launcher_dir is None:
+                os.environ.pop("RECENS_LAUNCHER_DIR", None)
+            else:
+                os.environ["RECENS_LAUNCHER_DIR"] = old_launcher_dir
+
+    # Session helper protocol: text, image, file-list import, limits, cleanup.
+    class FakeReader:
+        def __init__(self, text=None, image=None, targets=None):
+            self.text = text
+            self.image = image
+            self.targets = targets or {}
+
+        def available(self):
+            return True
+
+        def read_text(self):
+            return self.text
+
+        def read_target(self, mime):
+            if mime == "image/png":
+                return self.image
+            return self.targets.get(mime)
+
+    def rpc(sock_path, payload):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(5)
+        sock.connect(str(sock_path))
+        sock.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+        data = b""
+        while b"\n" not in data:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+        sock.close()
+        return json.loads(data.split(b"\n", 1)[0].decode("utf-8"))
+
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp)
+        old_session_root = os.environ.get("RECENS_SESSION_ROOT")
+        os.environ["RECENS_SESSION_ROOT"] = str(base / "sessions")
+        try:
+            paths = config_paths(
+                config=str(base / "config.json"),
+                state=str(base / "state"),
+                projects_root=str(base / "projects"),
+            )
+            paths.ensure_state_dirs()
+            manifest = {"installation_id": "test-install", "core": {"volumes": {}}, "apps": {}}
+            source = base / "photo.png"
+            source.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+            reader = FakeReader(
+                text=None,
+                image=b"\x89PNG\r\n\x1a\nimg",
+                targets={"text/uri-list": f"file://{source}\n".encode("utf-8")},
+            )
+            helper = SessionHelper(paths, manifest, reader=reader)
+            helper.start()
+            try:
+                assert (os.stat(str(helper.socket_path)).st_mode & 0o777) == 0o600
+                image_resp = rpc(helper.socket_path, {"op": "image", "mime": "image/png"})
+                assert image_resp["ok"]
+                assert base64.b64decode(image_resp["data"]) == b"\x89PNG\r\n\x1a\nimg"
+                text_resp = rpc(helper.socket_path, {"op": "text"})
+                assert text_resp["ok"]
+                imported_path = text_resp["text"]
+                assert imported_path.startswith("/attachments/")
+                assert imported_path.endswith("/inbox/photo.png")
+                assert (helper.inbox / "photo.png").exists()
+                bad = rpc(helper.socket_path, {"op": "read_host_file", "path": "/etc/passwd"})
+                assert not bad.get("ok")
+            finally:
+                helper.stop()
+            assert not helper.session_dir.exists()
+            assert not helper.socket_path.exists()
+
+            reader_text = FakeReader(text="hello clipboard")
+            helper = SessionHelper(paths, manifest, reader=reader_text)
+            helper.start()
+            try:
+                env = dict(os.environ)
+                env["RECENS_CLIPBOARD_SOCKET"] = str(helper.socket_path)
+                text_proc = subprocess.run(
+                    [sys.executable, str(ROOT / "devbox" / "assets" / "shims" / "xclip"), "-selection", "clipboard", "-o"],
+                    env=env,
+                    capture_output=True,
+                    timeout=10,
+                )
+                assert text_proc.returncode == 0, text_proc.stderr
+                assert text_proc.stdout == b"hello clipboard"
+                write_proc = subprocess.run(
+                    [sys.executable, str(ROOT / "devbox" / "assets" / "shims" / "xclip"), "-i"],
+                    env=env,
+                    input=b"x",
+                    capture_output=True,
+                    timeout=10,
+                )
+                assert write_proc.returncode != 0
+            finally:
+                helper.stop()
+
+            reader_image = FakeReader(text=None, image=b"\x89PNG\r\n\x1a\nimg")
+            helper = SessionHelper(paths, manifest, reader=reader_image)
+            helper.start()
+            try:
+                env = dict(os.environ)
+                env["RECENS_CLIPBOARD_SOCKET"] = str(helper.socket_path)
+                for shim in ("xclip", "wl-paste"):
+                    args = ["-selection", "clipboard", "-t", "image/png", "-o"] if shim == "xclip" else ["-t", "image/png"]
+                    proc = subprocess.run(
+                        [sys.executable, str(ROOT / "devbox" / "assets" / "shims" / shim), *args],
+                        env=env,
+                        capture_output=True,
+                        timeout=10,
+                    )
+                    assert proc.returncode == 0, proc.stderr
+                    assert proc.stdout == b"\x89PNG\r\n\x1a\nimg"
+            finally:
+                helper.stop()
+        finally:
+            if old_session_root is None:
+                os.environ.pop("RECENS_SESSION_ROOT", None)
+            else:
+                os.environ["RECENS_SESSION_ROOT"] = old_session_root
+
+    # File import sanitization, regular-file-only, and size limits.
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp)
+        src = base / "weird name!.txt"
+        src.write_text("hello\n", encoding="utf-8")
+        link = base / "link.txt"
+        link.symlink_to(src)
+        big = base / "big.bin"
+        big.write_bytes(b"x" * 32)
+        inbox = base / "inbox"
+        imported = import_files(
+            [str(src), str(link), str(big)],
+            inbox,
+            "sid",
+            max_bytes=16,
+            max_files=10,
+        )
+        assert imported == ["/attachments/sid/inbox/weird_name_.txt"]
+        assert sanitize_filename(".hidden") == "hidden"
+        assert sanitize_filename("a/b c") == "a_b_c"
+        assert not (inbox / "link.txt").exists()
+        assert not (inbox / "big.bin").exists()
+        assert _parse_uri_list("file:///tmp/a%20b.png\n") == ["/tmp/a b.png"]
+        assert _parse_gnome_copied("copy\nfile:///tmp/a.png\n") == ["/tmp/a.png"]
+        assert _text_paths(str(src)) == [str(src)]
 
     from recens_dev import __version__
     assert __version__ == "0.1.4", __version__

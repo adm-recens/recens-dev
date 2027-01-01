@@ -1,0 +1,33 @@
+#!/bin/sh
+set -eu
+cwd=$(pwd -P)
+case "$cwd" in
+  /projects|/projects/*) ;;
+  *)
+    root="${RECENS_PROJECTS_ROOT:-}"
+    if [ -n "$root" ]; then
+      root=$(cd "$root" 2>/dev/null && pwd -P) || root=""
+    fi
+    if [ -z "$root" ]; then
+      echo "recens: opencode may only run under the projects root (/projects)" >&2
+      exit 1
+    fi
+    case "$cwd" in
+      "$root"|"$root"/*) ;;
+      *)
+        echo "recens: opencode may only run under the projects root ($root)" >&2
+        exit 1
+        ;;
+    esac
+    ;;
+esac
+exec_candidate() {
+  for candidate in /usr/local/bin/opencode /usr/bin/opencode; do
+    if [ -x "$candidate" ]; then
+      exec "$candidate" "$@"
+    fi
+  done
+  echo "recens: opencode binary not found" >&2
+  exit 127
+}
+exec_candidate "$@"

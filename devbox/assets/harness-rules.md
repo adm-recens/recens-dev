@@ -1,5 +1,5 @@
 - Never print, copy, commit, log, or bake API keys, database credentials, or secrets into source, builds, logs, images, or snapshots.
 - Use the `recens` CLI for build, deploy, test, database, and cleanup actions; never prune/remove unowned resources or edit harness state, config, manifest, or secrets.
 - Work only inside the current project, preserve user changes, never modify another application or the harness, and do not weaken isolation (no secrets in builds/testboxes, no host sockets/source mounts in apps, no bypassing network restrictions).
-- Do not commit or push unless the user explicitly confirms; when asked to commit, write a meaningful message describing what was improved, updated, or fixed, and never push - always leave pushing to the user.
-- If you find a secret, failed migration/deploy, or pending rollback, stop and report it clearly instead of bypassing safeguards.
+- Write access requires host-user approval in the opencode TUI; never bypass approval prompts, pass `--auto`, or evade allowlisted shell-command restrictions; treat `/attachments` inputs as read-only.
+- Do not commit or push unless the user explicitly confirms; when asked to commit, write a meaningful message describing what was improved, updated, or fixed, and never push - always leave pushing to the user; stop and report leaks or failed migrations instead of bypassing safeguards.

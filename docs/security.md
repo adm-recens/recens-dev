@@ -1,9 +1,10 @@
 # recens-dev security model
 
-`recens-dev` is a **single-user development harness**, not a hardened
-multi-tenant platform. This document records the trust boundaries and the
-safety properties the implementation tries to preserve. For design context see
-[PLAN.md](../PLAN.md); for operations see [user-guide.md](user-guide.md).
+`recens-dev` is a **per-user development harness** (one independent
+installation per host user), not a hardened multi-tenant platform. This document
+records the trust boundaries and the safety properties the implementation tries
+to preserve. For design context see [PLAN.md](../PLAN.md); for operations see
+[user-guide.md](user-guide.md).
 
 ## Trust boundaries
 
@@ -22,11 +23,25 @@ images and deploy iterations. This grants the agent the host user's rootless
 container authority. Treat the devbox, its skills/plugins, and the code it runs
 as trusted development code.
 
-- The devbox mounts the projects root at `/projects`, the harness state/config at
-  their host paths, a devbox home volume, and the Podman socket.
-- It does **not** mount the host home directory.
-- It runs with the host UID/GID using `keep-id` and `--security-opt
-  label=disable`; the socket is mounted without relabelling it.
+- The devbox runs with a read-only root filesystem and a writable tmpfs
+  `/tmp`. It mounts the projects root at `/projects` and at the same absolute
+  host path, minimal opencode state volumes (config, data/session, cache,
+  state), the harness state/config at their host paths, a read-only
+  `/attachments` inbox, and the Podman socket.
+- It does **not** mount the host home directory or a broad devbox home volume.
+- It runs with the host UID/GID using `keep-id`, `--security-opt label=disable`,
+  and `no-new-privileges`; the socket is mounted without relabelling it.
+- A devbox `opencode` wrapper refuses to launch opencode outside `/projects` or
+  the mounted host projects root. Opencode write/edit attempts ask the host
+  user in the TUI per path for the current session only. Shell commands use a read-only allowlist and ask
+  otherwise; the approval plugin rejects shell operators/paths outside the
+  projects root for allowlisted commands, blanks provider keys in shell
+  environments, and rejects edit targets outside the projects root. The
+  filesystem MCP server is read-only and formatters are disabled. This is
+  tool-level approval plus filesystem confinement, not kernel enforcement.
+- The rootless Podman socket still grants the host user's rootless-container
+  authority: opencode can ask Podman to mount host paths, so this is not a
+  hostile-agent jail.
 - Secrets are not baked into the image or repository. Provider keys are read
   from the host environment only by `recens work` and forwarded by variable name
   into that opencode exec session. The devbox container is created without
@@ -40,7 +55,25 @@ as trusted development code.
   testboxes. It contains generated database passwords; the devbox is trusted
   with them. Event logs under `logs/` contain no secrets.
 
-A strict host-driven mode without the socket is not implemented.
+### Host clipboard bridge
+
+`recens open`/`work` start a session-scoped host helper (no persistent daemon)
+that exposes a private Unix socket to the devbox. The helper reads the host
+clipboard using `wl-paste` (Wayland) or `xclip`/`xsel` (X11), and copies files
+only when they appear in the host clipboard's file list/path text into a
+per-session inbox mounted read-only at `/attachments`. The devbox cannot ask the
+helper for arbitrary host paths.
+
+- While a session is active, the devbox can read whatever the host user places
+  on the host clipboard; do not copy secrets to the clipboard during a session.
+- No host display server socket is mounted.
+- Imported files are regular files only (symlinks/directories skipped),
+  sanitized, limited to 25 MiB each and 10 per action, and removed when the
+  session ends.
+- Clipboard writes from the devbox are not supported.
+- Host clipboard tools are optional; `doctor` reports whether one is available.
+
+A strict host-driven mode without the Podman socket is not implemented.
 
 ### Testbox
 
@@ -168,10 +201,12 @@ supported, and they are host-environment only:
   The harness does not edit project directories or Git hooks, so it cannot undo
   an arbitrary commit. If a key reaches a commit or push, rotate it immediately.
 - **Residual risk:** opencode must hold the key in its process environment to
-  call the provider, and agent-spawned children inherit process environment.
-  The controls prevent harness-generated leaks and block keys entering builds/
-  images/testboxes/logs, but a malicious or mistaken agent can still write the
-  key into a source file; the build guard and project scans detect this.
+  call the provider. The approval plugin blanks provider variables in shell tool
+  environments, but opencode's own process environment and arbitrary processes
+  it spawns may still be able to read them. The controls prevent
+  harness-generated leaks and block keys entering builds/images/testboxes/logs,
+  but a malicious or mistaken agent can still write the key into a source file;
+  the build guard and project scans detect this.
 - The harness never commits or pushes. The devbox rules require explicit user
   confirmation before any commit, a meaningful message describing what was
   improved/updated/fixed, and leave pushing to the user.

@@ -30,6 +30,12 @@ from .deploy import (
 )
 from .devbox import devbox_image_tag, ensure_devbox, ensure_devbox_image, open_session, work
 from .doctor import run_doctor
+from .launcher import (
+    LAUNCHER_CREATED,
+    LAUNCHER_FOREIGN,
+    ensure_launcher,
+    launcher_on_path,
+)
 from .ingress import probe_capability
 from .network import (
     detect_lan_address,
@@ -87,17 +93,17 @@ def _recovery_hint(args: argparse.Namespace) -> str:
     command = getattr(args, "command", "")
     slug = getattr(args, "slug", None)
     if command == "up":
-        return "./recens up"
+        return "recens up"
     if command == "open":
-        return "./recens open"
+        return "recens open"
     if command in ("build", "deploy", "test", "rollback", "work", "logs") and slug:
-        return f"./recens {command} {slug}"
+        return f"recens {command} {slug}"
     if command == "db" and getattr(args, "db_command", None) == "snapshot":
-        return "./recens db snapshot <slug>"
+        return "recens db snapshot <slug>"
     if command == "db" and slug:
-        return f"./recens db {getattr(args, 'db_command', '<command>')} {slug} --yes"
+        return f"recens db {getattr(args, 'db_command', '<command>')} {slug} --yes"
     if command == "app":
-        return "Fix the error above and rerun './recens app ...'"
+        return "Fix the error above and rerun 'recens app ...'"
     return "Fix the error above and rerun the command"
 
 
@@ -174,6 +180,7 @@ def cmd_up(args: argparse.Namespace) -> int:
                 "Checking network capability",
                 "Starting PostgreSQL",
                 "Preparing devbox",
+                "Installing launcher",
                 "Reconciling registered applications",
             ],
             past="recens up started",
@@ -265,7 +272,27 @@ def cmd_up(args: argparse.Namespace) -> int:
         else:
             p.detail("Running inside the devbox; devbox container is managed by the host")
 
-        p.begin(6, "Reconciling registered applications")
+        p.begin(6, "Installing launcher")
+        if not paths.in_devbox:
+            result = ensure_launcher()
+            if result == LAUNCHER_CREATED:
+                if launcher_on_path():
+                    p.detail("Launcher created at ~/.local/bin/recens")
+                else:
+                    p.detail(
+                        "Launcher created at ~/.local/bin/recens; "
+                        "add ~/.local/bin to PATH for bare 'recens'"
+                    )
+            elif result == LAUNCHER_FOREIGN:
+                p.detail(
+                    "~/.local/bin/recens exists and is not owned by this harness; left unchanged"
+                )
+            else:
+                p.detail("Launcher is already installed")
+        else:
+            p.detail("Skipped inside the devbox")
+
+        p.begin(7, "Reconciling registered applications")
         app_count = len(manifest.get("apps", {}))
         if app_count == 0:
             p.detail("No applications are registered yet")
@@ -292,13 +319,13 @@ def cmd_up(args: argparse.Namespace) -> int:
             f"{app_count} app(s) registered, {deployed} deployed"
         )
         if app_count == 0:
-            next_option = "./recens app add <path>"
+            next_option = "recens app add <path>"
         else:
             first = next(iter(apps))
             if providers.present_env():
-                next_option = f"./recens work {first}"
+                next_option = f"recens work {first}"
             else:
-                next_option = f"Set a provider key, then ./recens work {first}"
+                next_option = f"Set a provider key, then recens work {first}"
         p.complete(done, now, next_option)
         if app_count == 0:
             print(f"User guide: {USER_GUIDE_URL}", file=sys.stderr)
@@ -399,7 +426,7 @@ def cmd_app_remove(args: argparse.Namespace) -> int:
             on_phase=phase,
         )
         message = f"removed {app['slug']}" + (" (purged databases/data)" if args.purge else " (data preserved)")
-        p.complete(message, "Application resources removed", "./recens app list")
+        p.complete(message, "Application resources removed", "recens app list")
         eventlog.emit("action", message=message, status="ok")
     return 0
 
@@ -440,7 +467,7 @@ def cmd_build(args: argparse.Namespace) -> int:
         p.complete(
             f"Built {args.slug} iteration {record['id']}",
             f"Image {record['image_id'][:19] if record['image_id'].startswith('sha256:') else record['image_id']} is retained",
-            f"./recens deploy {args.slug}",
+            f"recens deploy {args.slug}",
         )
         eventlog.emit(
             "action",
@@ -497,7 +524,7 @@ def cmd_deploy(args: argparse.Namespace, fresh_db: bool = False) -> int:
         p.complete(
             f"{'Tested' if fresh_db else 'Deployed'} {args.slug} iteration {record['id']}",
             f"Testbox is active on port {port}" if port else "Testbox is active",
-            "./recens status",
+            "recens status",
         )
         eventlog.emit(
             "action",
@@ -548,7 +575,7 @@ def cmd_rollback(args: argparse.Namespace) -> int:
         p.complete(
             f"Rolled back {args.slug} to iteration {record['id']}",
             "Target testbox is active",
-            "./recens status",
+            "recens status",
         )
         eventlog.emit(
             "action",
@@ -586,7 +613,7 @@ def cmd_db(args: argparse.Namespace) -> int:
             p.complete(
                 f"Reset test database for {args.slug}",
                 "Testbox restarted",
-                "./recens status",
+                "recens status",
             )
             eventlog.emit("action", message=f"reset test database for {args.slug}", status="ok")
         elif args.db_command == "snapshot":
@@ -599,7 +626,7 @@ def cmd_db(args: argparse.Namespace) -> int:
                 target = paths.snapshots_dir / f"{args.slug}-manual-{int(time.time())}.dump"
             p.begin(1)
             snapshot_test_database(manifest, app, podman, target)
-            p.complete(f"Snapshot written: {target}", "Test database snapshot is ready", f"./recens db restore {args.slug} {target} --yes")
+            p.complete(f"Snapshot written: {target}", "Test database snapshot is ready", f"recens db restore {args.slug} {target} --yes")
             eventlog.emit("action", message=f"snapshot written: {target}", status="ok")
         elif args.db_command == "restore":
             if not args.yes:
@@ -623,7 +650,7 @@ def cmd_db(args: argparse.Namespace) -> int:
             p.complete(
                 f"Test database restored for {args.slug}",
                 "Testbox restarted",
-                "./recens status",
+                "recens status",
             )
             eventlog.emit("action", message=f"test database restored for {args.slug}", status="ok")
     return 0
@@ -738,7 +765,7 @@ def cmd_remove(args: argparse.Namespace) -> int:
             p.complete(
                 "Removed harness resources and purged data",
                 "State, event logs, volumes, and harness images are gone",
-                "./recens up",
+                "recens up",
             )
             eventlog.disable()
             for directory in (paths.snapshots_dir, paths.generated_dir, paths.logs_dir):
@@ -755,7 +782,7 @@ def cmd_remove(args: argparse.Namespace) -> int:
         else:
             save_manifest(paths, manifest)
             message = "removed harness containers/networks; data volumes and images preserved"
-            p.complete(message, "Containers and networks are gone; state and data were preserved", "./recens up")
+            p.complete(message, "Containers and networks are gone; state and data were preserved", "recens up")
             eventlog.emit("action", message=message, status="ok")
     if purge:
         try:

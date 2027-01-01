@@ -41,6 +41,8 @@ class Integration:
                 "RECENS_CONFIG": str(self.config),
                 "RECENS_STATE": str(self.state),
                 "RECENS_PROJECTS_ROOT": str(self.projects),
+                "RECENS_LAUNCHER_DIR": str(root / "bin"),
+                "RECENS_SESSION_ROOT": str(root / "sessions"),
             }
         )
         if lan:
@@ -88,10 +90,16 @@ class Integration:
 
     def prepare(self) -> None:
         if self.root.exists():
-            if not (self.root / MARKER).exists():
-                raise SystemExit(f"refusing to remove non-test directory: {self.root}")
-            shutil.rmtree(self.root)
-        self.root.mkdir(parents=True)
+            if (self.root / MARKER).exists():
+                shutil.rmtree(self.root)
+            else:
+                try:
+                    next(self.root.iterdir())
+                except StopIteration:
+                    pass
+                else:
+                    raise SystemExit(f"refusing to remove non-test directory: {self.root}")
+        self.root.mkdir(parents=True, exist_ok=True)
         (self.root / MARKER).write_text("recens integration test\n", encoding="utf-8")
         self.projects.mkdir()
         shutil.copytree(
@@ -121,6 +129,31 @@ class Integration:
         assert manifest["core"]["containers"].get("devbox"), "devbox not created"
         devbox_id = manifest["core"]["containers"]["devbox"]["id"]
         assert self.podman.container_running(devbox_id), "devbox is not running"
+        launcher = self.root / "bin" / "recens"
+        assert launcher.is_symlink(), "recens up did not create the launcher symlink"
+        assert launcher.resolve() == (ROOT / "recens").resolve()
+        item = self.podman.inspect("container", devbox_id) or {}
+        assert (item.get("HostConfig") or {}).get("ReadonlyRootfs"), "devbox rootfs is not read-only"
+        mounts = item.get("Mounts") or []
+        destinations = {str(m.get("Destination")) for m in mounts if isinstance(m, dict)}
+        assert "/projects" in destinations, destinations
+        assert str(self.projects) in destinations, destinations
+        assert "/attachments" in destinations, destinations
+        assert "/run/podman/podman.sock" in destinations, destinations
+        assert "/home/devbox" not in destinations, destinations
+        volumes = manifest["core"].get("volumes", {})
+        for key in ("devbox_config", "devbox_chromium", "devbox_data", "devbox_cache", "devbox_state_dir"):
+            assert key in volumes, volumes
+        outside = self.podman.exec_capture(
+            devbox_id, ["sh", "-c", "touch /home/devbox/blocked 2>/dev/null"], check=False
+        )
+        assert outside.returncode != 0, "devbox wrote outside /projects"
+        inside = self.podman.exec_capture(
+            devbox_id,
+            ["sh", "-c", "touch /projects/.recens-write-check && rm -f /projects/.recens-write-check"],
+            check=False,
+        )
+        assert inside.returncode == 0, inside.stderr.decode("utf-8", "replace")
         rules_check = self.podman.exec_capture(
             devbox_id,
             [
@@ -132,10 +165,12 @@ class Integration:
                     "assert 'model' not in c; "
                     "assert 'plugins' not in c; "
                     "assert c.get('default_agent') == 'plan'; "
-                    "assert len(c.get('plugin', [])) == 3; "
+                    "assert len(c.get('plugin', [])) == 4; "
                     "skills=c.get('skills'); "
                     "paths=skills if isinstance(skills, list) else skills.get('paths', []); "
                     "assert len(paths) >= 4; "
+                    "assert c['permission']['edit']['*'] == 'ask'; "
+                    "assert c['permission']['bash']['*'] == 'ask'; "
                     "assert '/opt/opencode/harness-rules.md' in c.get('instructions', []); "
                     "open('/opt/opencode/harness-rules.md').read()"
                 ),
@@ -149,11 +184,23 @@ class Integration:
         debug_cfg = self.podman.exec_capture(devbox_id, ["opencode", "debug", "config"], check=False)
         assert debug_cfg.returncode == 0, debug_cfg.stderr.decode("utf-8", "replace")
         resolved = json.loads(debug_cfg.stdout.decode("utf-8", "replace"))
-        assert len(resolved.get("plugin", [])) >= 3, resolved.get("plugin")
+        assert len(resolved.get("plugin", [])) >= 4, resolved.get("plugin")
         assert len((resolved.get("skills") or {}).get("paths", [])) >= 4, resolved.get("skills")
+        mcp_servers = (resolved.get("mcp") or {})
+        fs_entry = mcp_servers.get("filesystem") or (mcp_servers.get("servers") or {}).get("filesystem") or {}
+        fs_cmd = fs_entry.get("command", [])
+        assert "--read-only" in fs_cmd, fs_cmd
         skill_check = self.podman.exec_capture(devbox_id, ["opencode", "debug", "skill"], check=False)
         assert skill_check.returncode == 0, skill_check.stderr.decode("utf-8", "replace")
         assert b'"name"' in skill_check.stdout, "opencode debug skill returned no skills"
+        plan_agent = self.podman.exec_capture(devbox_id, ["opencode", "debug", "agent", "plan"], check=False)
+        assert plan_agent.returncode == 0, plan_agent.stderr.decode("utf-8", "replace")
+        plan_cfg = json.loads(plan_agent.stdout.decode("utf-8", "replace"))
+        edit_rules = [r for r in plan_cfg.get("permission", []) if r.get("permission") == "edit"]
+        assert edit_rules and edit_rules[-1].get("action") == "ask", edit_rules[-3:]
+        open_outside = self.cli(["open"], check=False)
+        assert open_outside.returncode != 0, "open from outside projects root should fail"
+        assert "current working directory must be inside the projects root" in open_outside.stderr, open_outside.stderr
 
         # Unrelated resource that must survive every harness operation.
         self.unrelated = f"recens-it-unrelated-{os.getpid()}"

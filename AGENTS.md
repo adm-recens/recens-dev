@@ -156,8 +156,23 @@ Implementation exists in this directory:
   `history` command; `up` resumes stored state after host reboot and prints the
   user guide link after initial setup.
 - `recens open [PATH]` opens opencode without an application (optional
-  `--model`); `work` also accepts `--model`. `app remove --purge` and
-  `remove --purge` clean app/state artifacts consistently.
+  `--model`); bare `open` uses cwd only when inside the configured projects root
+  and errors otherwise; `work` also accepts `--model`. `up` installs a
+  per-user `~/.local/bin/recens` launcher symlink (idempotent, foreign paths
+  preserved); `doctor` checks it. `app remove --purge` and `remove --purge`
+  clean app/state artifacts consistently.
+- Devbox confinement: read-only rootfs, writable tmpfs `/tmp`, minimal opencode
+  config/data/cache/state volumes, projects root at `/projects` and same host
+  path, read-only `/attachments`, harness state/config, and rootless Podman
+  socket; no broad home volume.
+- Write approval: opencode edit/write asks the host user per path/session;
+  bash uses a read-only allowlist and asks otherwise; approval plugin guards
+  allowlisted commands/paths and blanks provider keys in shell environments;
+  filesystem MCP is read-only; formatters disabled; no `--auto`.
+- Host paste: session-scoped clipboard helper (no persistent daemon) + devbox
+  shims for text/PNG/file-list import into read-only per-session inbox; host
+  clipboard tools (`wl-paste`/`xclip`/`xsel`) reported by `doctor`; no host
+  display socket; clipboard writes unsupported.
 - `toolboxes/` placeholders document optional on-demand media/Android tool
   containers; nothing there is built by `up` or baked into the devbox.
 - Host-env-only provider keys for OpenRouter/Moonshot/Gemini with session-only

@@ -47,15 +47,21 @@ COPY recens /opt/recens/recens
 COPY recens_dev /opt/recens/recens_dev
 RUN chmod 0755 /opt/recens/recens
 
+RUN mkdir -p /opt/recens/bin
+COPY devbox/assets/shims/xclip /opt/recens/bin/xclip
+COPY devbox/assets/shims/wl-paste /opt/recens/bin/wl-paste
+COPY devbox/assets/shims/opencode /opt/recens/bin/opencode
+RUN chmod 0755 /opt/recens/bin/xclip /opt/recens/bin/wl-paste /opt/recens/bin/opencode
+
 RUN set -eux; \
     groupadd -o -g "${DEVBOX_GID}" devbox 2>/dev/null || true; \
     useradd -o -u "${DEVBOX_UID}" -g "${DEVBOX_GID}" -m -d /home/devbox -s /bin/bash devbox 2>/dev/null || true; \
-    mkdir -p /home/devbox/.config/opencode /home/devbox/.local/share/opencode /home/devbox/.cache /home/devbox/.local/state; \
+    mkdir -p /home/devbox/.config/opencode /home/devbox/.config/chromium /home/devbox/.local/share/opencode /home/devbox/.cache /home/devbox/.local/state; \
     cp /opt/opencode/opencode.json /home/devbox/.config/opencode/opencode.json; \
     chown -R "${DEVBOX_UID}:${DEVBOX_GID}" /home/devbox
 
 ENV HOME=/home/devbox \
-    PATH="/opt/recens:/opt/opencode/node_modules/.bin:${PATH}" \
+    PATH="/opt/recens/bin:/opt/recens:/opt/opencode/node_modules/.bin:${PATH}" \
     CHROME_PATH=/usr/bin/chromium \
     CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS=1
 

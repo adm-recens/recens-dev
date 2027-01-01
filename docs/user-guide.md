@@ -61,14 +61,19 @@ Requirements:
 The harness intentionally does **not** install Podman or host packages. If a
 prerequisite is missing, `recens doctor` reports it with guidance.
 
-Clone the repository and run the CLI from the checkout (or put `recens` on your
-`PATH` / create a convenient alias):
+Clone the repository and run the CLI from the checkout:
 
 ```bash
 git clone https://github.com/adm-recens/recens-dev.git
 cd recens-dev
 ./recens --version
 ```
+
+On the first `./recens up` (on the host), the harness installs a symlink at
+`~/.local/bin/recens` pointing at that checkout, so bare `recens` works from any
+folder for that host user. If `~/.local/bin` is not on your `PATH`, add it (the
+`up` output and `recens doctor` warn about this). Each user gets their own
+launcher, config, state, rootless Podman installation, and devbox.
 
 No daemon, Compose, registry, or system service is installed. State and
 configuration live outside the checkout.
@@ -201,13 +206,14 @@ command, followed by the redacted error detail. The full history, including
 every Podman call and timing, is in the event log (see `recens history` below).
 
 On a first-time installation with no apps registered, the final `Next` line is
-`./recens app add <path>` and the user guide link is printed beneath the block
+`recens app add <path>` and the user guide link is printed beneath the block
 so you can continue with:
 https://github.com/adm-recens/recens-dev/blob/main/docs/user-guide.md
 
 `up` is idempotent. If the devbox image tag changes because the checkout
 changed, `up` rebuilds it and recreates the devbox container while keeping the
-devbox home volume. If the Podman server version or LAN address changes, the
+split opencode state volumes (and best-effort migrating legacy `devbox_home`
+state once). If the Podman server version or LAN address changes, the
 network capability is re-probed and running testboxes are recreated so their
 host bindings match the new address/mode. `--reprobe` forces the probe.
 
@@ -225,7 +231,7 @@ service). Run the same `up` command again:
 
 `up` resumes existing PostgreSQL/devbox containers and recreates running
 testboxes/ingress from the recorded current iteration and ports. Application
-test data, development data, devbox home, and app registrations are preserved.
+test data, development data, devbox opencode state, and app registrations are preserved.
 Then use `./recens status` or `./recens doctor`.
 
 If there is more than one LAN address, or auto-detection is ambiguous, pass
@@ -482,22 +488,28 @@ If you are happy with the result, keep the current iteration; if not, roll back.
 ### The devbox
 
 The devbox image contains opencode, Git, Python, Chromium, `podman-remote`, the
-`recens` CLI, the pinned skills/plugins, and MCP servers. At runtime it mounts:
+`recens` CLI, the pinned skills/plugins, and MCP servers. It runs with a
+read-only root filesystem and only these writable mounts:
 
-- the host projects root at `/projects` (read-write);
+- the configured projects root at `/projects` and at its same absolute host
+  path (so host paths under `~/Projects` work when pasted);
+- minimal named volumes for opencode config, data/session, cache, state, and
+  the Chromium profile under `/home/devbox`;
 - the harness state and config at their host paths;
-- the host rootless Podman socket at `/run/podman/podman.sock`;
-- a persistent home volume for opencode config/cache/session data.
+- a read-only `/attachments` mount for host clipboard imports;
+- the host rootless Podman socket at `/run/podman/podman.sock`.
 
 It does not mount your host home directory. The container runs with the host
-UID/GID and uses `keep-id` mapping. The socket gives it the host user's
-rootless-container authority; see [security.md](security.md).
+UID/GID and uses `keep-id` mapping. `/tmp` is an ephemeral tmpfs. The socket
+gives it the host user's rootless-container authority; see
+[security.md](security.md).
 
 ### Open the devbox
 
 New opencode sessions start in the built-in **Plan** agent by default
-(`default_agent: plan`); Plan mode disallows edit tools. Switch to Build in
-opencode's agent picker when you are ready to edit files.
+(`default_agent: plan`). Write/edit attempts ask the host user in the opencode
+TUI for the target file/path; approvals are per session and per path and are
+not persisted across restarts. You can deny or switch agents in the picker.
 
 With an application and its development database:
 
@@ -513,19 +525,23 @@ From inside the devbox, `recens work myapp` sets the same environment and runs
 opencode directly in `/projects/<app-path>` when provider keys were placed in
 that environment.
 
-Without an application or a working directory:
+Without an application or a working directory (from any folder under the
+projects root):
 
 ```bash
-./recens open
-# or open a directory under the projects root:
-./recens open myapp
+cd ~/Projects/myapp
+recens open
+# or from anywhere, with an explicit path relative to the projects root:
+recens open myapp
 # optional explicit model:
-# ./recens open --model openrouter/deepseek/deepseek-v4.1-flash-1214
+# recens open --model openrouter/deepseek/deepseek-v4.1-flash-1214
 ```
 
 `open` starts opencode in the devbox without a registered app and without
-`DATABASE_URL`. With no argument it uses `/projects` (the projects root); an
-optional path must resolve inside the projects root. It uses the same
+`DATABASE_URL`. With no argument it uses the current working directory if it is
+inside the configured projects root; running it from outside the projects root
+fails with an error. An explicit relative path is resolved from the projects
+root, and any explicit path must resolve inside that root. It uses the same
 host-environment-only provider key forwarding and post-session leak scan as
 `work`.
 
@@ -537,10 +553,59 @@ podman exec -it <devbox-container> bash
 ```
 
 Provider keys are not forwarded into a plain shell. To run opencode with keys
-from a shell, use `./recens work <slug>` or `./recens open` from the host, or
+from a shell, use `recens work <slug>` or `recens open` from the host, or
 manually pass only the required variable name from the host, e.g.
 `podman exec -it --env OPENROUTER_API_KEY <devbox-container> opencode` (this
-bypasses harness logging and leak scanning; prefer `recens open`).
+bypasses harness logging, leak scanning, and host paste; prefer `recens open`).
+
+### Write approval and shell commands
+
+- Edit/write/patch attempts prompt the host user in the opencode TUI with the
+  target path. Approvals last only for the current opencode session; restarting
+  opencode asks again.
+- Shell commands use a read-only allowlist (for example `git status/diff/log`,
+  `ls`, `pwd`, `rg`, `grep`, `cat`, `head`, `tail`, `wc`). Everything else asks
+  the host user. Shell operators (`;`, `&&`, `|`, redirection, substitution)
+  are rejected with allowlisted commands, and allowlisted commands cannot read
+  paths outside `/projects`/the projects root.
+- The filesystem MCP server runs with `--read-only`; formatters are disabled.
+  Never run `opencode --auto`; it bypasses approval prompts.
+- Provider keys are blanked in shell command environments; the shell cannot
+  print them via `env` or `printenv`.
+- The devbox `opencode` wrapper refuses to start opencode outside `/projects`
+  (or the mounted host projects root). This is tool-level approval plus devbox
+  filesystem confinement. It is not a kernel sandbox: the rootless Podman
+  socket still lets opencode ask Podman to mount host paths, as documented in
+  [security.md](security.md).
+
+### Paste text, images, PDFs, and files from the host
+
+When `recens open` or `recens work` runs on the host, it starts a session-scoped
+clipboard helper (no persistent daemon) and exposes a private Unix socket to the
+devbox. The helper reads the host clipboard using `wl-paste` on Wayland or
+`xclip`/`xsel` on X11; `recens doctor` reports whether a host clipboard tool is
+available.
+
+- **Text**: terminal bracketed paste works normally; opencode's clipboard paste
+  reads host text through the bridge.
+- **Images**: copy an image on the host and paste in opencode; the helper
+  returns PNG bytes to opencode's attachment flow.
+- **PDFs/images/files**: copy files in the host file manager (or copy their
+  path as text) and paste in opencode. The helper copies regular files into a
+  per-session inbox mounted read-only at `/attachments/<session>/inbox/` and
+  returns that path. Images/PDF/SVG attach as context; other files can be read
+  by the agent from the inbox path. Files are limited to 25 MiB each and 10 per
+  clipboard action; symlinks and directories are skipped. The inbox is deleted
+  when the session ends.
+- **Drag and drop**: works for files under the projects root (mounted at the
+  same host path) or inside the inbox; arbitrary host-path drag/drop is not
+  supported—use file-manager copy + paste.
+- The helper only exposes clipboard content; the devbox cannot ask it to read
+  arbitrary host paths. While a session is active, the devbox can read whatever
+  you place on the host clipboard. Clipboard writes from the devbox are not
+  supported.
+- Image/PDF attachments require a model that supports those inputs. Text paste
+  works with any model.
 
 ### Provider keys, models, and harness rules
 
@@ -611,11 +676,16 @@ opencode is configured with:
 
 - the vendored skills under `/opt/opencode/skills`;
 - plugins under `/opt/opencode/plugins` and the vendored `superpowers` package;
-- filesystem MCP restricted to `/projects`;
+- filesystem MCP restricted to `/projects` and started with `--read-only`;
 - PostgreSQL MCP using `{env:DATABASE_URL}` (so it uses the app's development
   database when launched through `recens work`);
 - chrome-devtools MCP in headless mode using `/usr/bin/chromium` (the MCP
-  server is started with `--executablePath /usr/bin/chromium`).
+  server is started with `--executablePath /usr/bin/chromium`);
+- managed permissions: edit/write asks the host user per path/session, shell
+  commands use the read-only allowlist and ask otherwise, external directories
+  outside `/projects` are denied, formatter is disabled, and the
+  `harness-approval` plugin guards allowlisted commands and strips provider keys
+  from shell environments.
 
 ### Seeing the app from the devbox
 
@@ -790,7 +860,7 @@ Run on the host, not inside the devbox:
   images, app registrations, snapshots, config, secrets, and event logs. A later
   `up` recreates the containers and reattaches the existing data volumes.
 - `remove --purge --yes` additionally removes recorded volumes (including
-  PostgreSQL data and devbox home), harness-owned images, snapshots, generated
+  PostgreSQL data and devbox opencode state volumes), harness-owned images, snapshots, generated
   configs, event logs, the manifest, and secrets, and cleans the state
   directories. It leaves the config file and pinned base images, and never
   touches unrelated containers/volumes/images.
@@ -895,6 +965,8 @@ python3 tests/integration.py --lan-address <host-lan-ip>
 `tests/integration.py` creates a temporary installation and cleans it up. It:
 
 - runs `up` with a fresh installation and starts a devbox/PostgreSQL;
+- checks launcher creation, read-only devbox rootfs/mounts, opencode
+  permissions/read-only MCP, and `open` outside the projects root refusal;
 - registers, builds, and tests two sample applications;
 - checks loopback/LAN health and seeded data;
 - checks no source/socket mount, read-only rootfs, non-root testbox;
@@ -935,7 +1007,12 @@ substitute for firewall verification.
 | `remove` inside devbox errors | Run `remove` / `remove --purge` on the host, not inside the devbox. |
 | `opencode` asks for auth / `work` or `open` says no provider key | Follow [Configure provider API keys](#configure-provider-api-keys): export `OPENROUTER_API_KEY`, `MOONSHOT_API_KEY`, or `GEMINI_API_KEY` in the host environment and run from the host. |
 | Cannot connect from phone / wrong LAN address | Run `ip -4 -o addr show scope global`, pass `./recens up --lan-address <host-lan-ip>`, verify the address is assigned and reachable, and open only the app port in the firewall. |
-| Skills/plugins not found in opencode | Run `./recens up` so the devbox image/config migration updates the devbox-home config and legacy `plugins` key, then verify with `opencode debug config` inside the devbox (`plugin` should list 3 entries and `skills.paths` the 4 managed roots). |
+| Skills/plugins not found in opencode | Run `./recens up` so the devbox image/config migration updates the devbox-home config and legacy `plugins` key, then verify with `opencode debug config` inside the devbox (`plugin` should list 4 entries and `skills.paths` the 4 managed roots). |
+| `recens: command not found` outside the checkout | Run `./recens up` once from the checkout to install `~/.local/bin/recens`, and ensure `~/.local/bin` is on `PATH` (`./recens doctor` reports it). |
+| `recens open` says working directory must be inside projects root | Run it from a folder under the configured projects root, or pass a path relative to the projects root (for example `recens open myapp`). |
+| Write/edit or shell command is asking for approval | Approve or deny in the opencode TUI; approvals are per session/per path. Allowlisted shell commands must be a single command without shell operators and with paths under `/projects`. |
+| Cannot paste image/file from host | Install `wl-paste` (Wayland) or `xclip`/`xsel` (X11) on the host and run `recens doctor`; copy the image/file on the host, then paste in opencode. Drag/drop works only for files under the projects root or inbox. |
+| `devbox root filesystem is writable` in doctor | Run `recens up` on the host to recreate the devbox with the read-only configuration. |
 | Model missing from opencode model list | Confirm its provider key is present (`./recens doctor`), launch via `./recens work`/`./recens open` from the host (not a plain devbox shell), search `/models`, and run `opencode models --refresh` inside the devbox if the catalog is cached/stale. OpenRouter models only appear when `OPENROUTER_API_KEY` is in the session. |
 | `secret scan detected provider key material` | Remove the file/content, do not commit it, and rotate the key if it was committed or pushed. `./recens history` shows the command; `./recens doctor` scans registered project trees. |
 | Need to see what `recens` did or why it failed | Run `./recens history --limit 50` (or `--json`); logs are under `<state>/logs/`. |

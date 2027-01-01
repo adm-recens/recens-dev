@@ -85,8 +85,16 @@ host
   `up`. Optional toolboxes are separate, pinned, on-demand containers with
   scoped ownership (see `toolboxes/README.md`); no host GUI/GPU/display/device
   passthrough by default.
-- Mounts the configured projects root read-write at `/projects` and only the
-  configuration and secrets it needs. Do not mount the host home directory.
+- Runs with a read-only root filesystem and mounts the configured projects root
+  read-write at `/projects` and at its same absolute host path, plus only the
+  minimal opencode state volumes, harness state/config, a read-only
+  `/attachments` clipboard inbox, and the rootless Podman socket. Do not mount
+  the host home directory.
+- Opencode write/edit attempts ask the host user in the TUI per path/session;
+  shell commands use a read-only allowlist and ask otherwise; the filesystem
+  MCP is read-only. This is tool-level approval plus filesystem confinement, not
+  a hostile-agent jail (the Podman socket remains the host user's rootless
+  container authority).
 - Has access to the host rootless Podman socket so the agent can build images
   and manage its application testboxes. This is the host user's rootless
   container authority, not root. Record this trust boundary explicitly.
@@ -260,8 +268,10 @@ Working command set:
 - `remove`: stop and remove harness resources; data removal requires a separate
   explicit purge.
 - `work <app>`: open opencode inside the devbox with the app development database.
-- `open [PATH]`: open opencode inside the devbox without an application or
-  working directory (default projects root).
+- `open [PATH]`: open opencode inside the devbox without an application. With
+  no `PATH`, use the current working directory if it is inside the configured
+  projects root; otherwise error. Explicit relative paths resolve from the
+  projects root and must resolve inside it.
 
 No command silently changes credentials, application registrations, LAN
 binding, or source. Destructive data operations require a preview and explicit
@@ -425,3 +435,14 @@ Required cases:
   global harness rules in every project. The rules require explicit
   confirmation before commits, meaningful commit messages, never pushing, and
   reporting leaks/failed migrations instead of bypassing safeguards.
+- Per-user installations: each host user gets their own launcher
+  (`~/.local/bin/recens`), config/state, rootless Podman, and devbox. `up`
+  installs the launcher idempotently and never overwrites foreign paths.
+- Host paste: a session-scoped host clipboard helper (no persistent daemon)
+  serves text, PNG images, and file-list imports to opencode through devbox
+  shims; imported files land in a read-only per-session inbox. No host display
+  socket is mounted; clipboard writes are not supported.
+- Opencode permissions: edit/write ask per path/session; bash uses a strict
+  read-only allowlist and asks otherwise; external directories outside
+  `/projects` are denied; filesystem MCP is read-only; formatters disabled.
+  Approvals are per session and not persisted; `--auto` is never used.

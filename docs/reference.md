@@ -37,6 +37,9 @@ Ensures the core installation is ready:
 - pulls `python`, `postgres`, and `nginx` images if missing;
 - builds/loads the pinned devbox image (host only);
 - creates the devbox and edge networks, PostgreSQL volume/container, and devbox;
+- on the host, installs `~/.local/bin/recens` as a symlink to the checkout
+  (idempotent; never overwrites a foreign file/symlink; warns if the launcher
+  directory is not on `PATH`);
 - probes the network and records `direct` or `ingress`;
 - ensures registered apps with a current iteration have their testbox/ingress;
 - re-probes when `--reprobe` is set, or when the Podman server version or LAN
@@ -228,7 +231,7 @@ Must run on the host (refused inside the devbox).
   volumes, images, app registrations, current iterations, snapshots, config,
   and secrets. `up` recreates containers against existing data.
 - `--purge --yes`: additionally removes recorded volumes (PostgreSQL data,
-  devbox home, app uploads), harness-owned images (iteration images and devbox
+  devbox opencode state volumes, app uploads), harness-owned images (iteration images and devbox
   image), snapshots, generated files, event logs, the manifest, and secrets, and
   cleans owned state directories/lock/empty state directory. Leaves config and
   pinned base images. Never touches unrelated resources.
@@ -265,15 +268,17 @@ recens open [PATH] [--model PROVIDER/MODEL]
 ```
 
 Opens opencode inside the devbox without a registered application and without
-`DATABASE_URL`. With no `PATH`, uses `/projects` (the projects root); an optional
-`PATH` must resolve inside the projects root. Uses the same host-env-only
-provider-key preflight, name-only forwarding, session-only key handling, and
-post-session leak scan as `work`. Requires the running devbox. With no `PATH`
-it uses `/projects` (projects root, no app selected). `--model` is passed to
-opencode as `--model`; without it opencode uses its provider/configured default.
-No fixed model is pinned. OpenRouter models are only listed when
-`OPENROUTER_API_KEY` is present in the opened session; launch from the host via
-`work`/`open` rather than a plain devbox shell.
+`DATABASE_URL`. With no `PATH`, uses the current working directory if it is
+inside the configured projects root; running from outside the projects root
+fails with an error. An explicit relative `PATH` is resolved from the projects
+root, and any explicit `PATH` must resolve inside the projects root. Uses the
+same host-env-only provider-key preflight, name-only forwarding, session-only
+key handling, post-session leak scan, and session clipboard helper as `work`.
+Requires the running devbox. `--model` is passed to opencode as `--model`;
+without it opencode uses its provider/configured default. No fixed model is
+pinned. OpenRouter models are only listed when `OPENROUTER_API_KEY` is present
+in the opened session; launch from the host via `work`/`open` rather than a
+plain devbox shell.
 
 ### `version`
 
@@ -357,7 +362,14 @@ Schema `1`:
   "core": {
     "networks": {"devbox": {"id": "...", "name": "..."}, "edge": {...}},
     "containers": {"devbox": {...}, "postgres": {...}},
-    "volumes": {"pgdata": {...}, "devbox_home": {...}},
+    "volumes": {
+      "pgdata": {...},
+      "devbox_config": {...},
+      "devbox_chromium": {...},
+      "devbox_data": {...},
+      "devbox_cache": {...},
+      "devbox_state_dir": {...}
+    },
     "images": {"devbox": {"id": "...", "name": "recens-devbox-<inst8>:<hash>"}}
   },
   "apps": {
@@ -448,7 +460,13 @@ root and the host projects root is available as `RECENS_PROJECTS_ROOT`.
 | State | `$XDG_STATE_HOME/recens-dev` or `~/.local/state/recens-dev` |
 | Projects root | `~/Projects` |
 | Postgres data | state volume `recens-<inst8>-pgdata` |
-| Devbox home | state volume `recens-<inst8>-devbox-home` |
+| Launcher | `~/.local/bin/recens` (symlink to checkout; override with `RECENS_LAUNCHER_DIR`) |
+| Devbox opencode config | state volume `recens-<inst8>-devbox-config` |
+| Devbox Chromium profile | state volume `recens-<inst8>-devbox-chromium` |
+| Devbox opencode data/session | state volume `recens-<inst8>-devbox-data` |
+| Devbox opencode cache | state volume `recens-<inst8>-devbox-cache` |
+| Devbox opencode state | state volume `recens-<inst8>-devbox-state` |
+| Host clipboard sessions | `$XDG_RUNTIME_DIR/recens-dev/<inst8>/sessions` (override `RECENS_SESSION_ROOT`), mounted read-only at `/attachments` |
 | Snapshots | `<state>/snapshots/` |
 | Generated configs | `<state>/generated/` |
 | Event logs | `<state>/logs/events.jsonl` (+ `.1`-`.3` backups, directory `0700`, files `0600`) |
@@ -479,6 +497,9 @@ Ownership labels:
 | `RECENS_CLIENT_PROJECTS_ROOT` | Client-side projects root (set to `/projects` inside the devbox). |
 | `RECENS_IN_DEVBOX` | Set to `1` by `up` when creating the devbox. |
 | `RECENS_HOST_SOCKET` | Host-rootless socket path to mount (internal/nested-host use). |
+| `RECENS_LAUNCHER_DIR` | Override the host launcher directory (default `~/.local/bin`). |
+| `RECENS_SESSION_ROOT` | Override the host clipboard session/inbox root (mounted read-only at `/attachments`). |
+| `RECENS_CLIPBOARD_SOCKET` | Set for an opencode exec session to the host helper socket; devbox clipboard shims use it. |
 | `RECENS_PODMAN` | Explicit Podman/podman-remote client binary. |
 | `CONTAINER_HOST` | Standard Podman remote socket URI. |
 | `OPENROUTER_API_KEY`, `MOONSHOT_API_KEY`, `GEMINI_API_KEY` | Host-only provider keys. Read by `recens work`/`recens open` and forwarded by variable name into that opencode exec session; never stored, logged, or passed to images/builds/testboxes. Names only are shown by `doctor`. Set once per host shell session and reuse for every project. |
@@ -517,13 +538,17 @@ plugins under `/opt/opencode/plugins`, npm packages under
 `/opt/opencode/node_modules`, CLI under `/opt/recens`, static `podman-remote` in
 `/usr/bin`, Chromium at `/usr/bin/chromium`.
 `/home/devbox/.config/opencode/opencode.json` is seeded from the image and
-persisted in the devbox home volume. The seed sets `"default_agent": "plan"` and
-uses opencode's `"plugin"` key (not `"plugins"`), with the three pinned plugins
-and four skill roots. On container start, migration additively adds the
-harness-rules instruction if absent, normalizes legacy `"plugins"` into
-`"plugin"`, ensures the managed plugin and skill entries are present (preserving
-user entries and `skills.urls`), sets `default_agent` to `plan` when missing
-(preserving an explicit user choice), removes only the old shipped default model
+persisted in the devbox config volume. The seed sets `"default_agent": "plan"`,
+uses opencode's `"plugin"` key (not `"plugins"`), with the four pinned plugins
+(including `harness-approval.js`) and four skill roots, and sets managed
+permissions: edit/write asks per path/session, bash uses a read-only allowlist
+and asks otherwise, external directories outside `/projects` are denied, and
+formatter is disabled. The filesystem MCP runs with `--read-only`. On container
+start, migration additively adds the harness-rules instruction if absent,
+normalizes legacy `"plugins"` into `"plugin"`, ensures the managed plugin, skill,
+and permission entries are present (preserving user entries and `skills.urls`),
+sets `default_agent` to `plan` when missing (preserving an explicit user
+choice), removes only the old shipped default model
 (`openrouter/deepseek/deepseek-v4-pro`) if still unchanged, and preserves
 user-edited models/skills/instructions. The devbox container is recreated if its
 old config still embeds provider env keys.
@@ -533,13 +558,24 @@ Mounts created by `up`:
 | Host source | Container destination | Mode |
 |---|---|---|
 | projects root | `/projects` | rw |
+| projects root (same absolute host path) | same host path | rw |
+| devbox config volume | `/home/devbox/.config/opencode` | rw |
+| devbox Chromium volume | `/home/devbox/.config/chromium` | rw |
+| devbox data volume | `/home/devbox/.local/share/opencode` | rw |
+| devbox cache volume | `/home/devbox/.cache` | rw |
+| devbox state volume | `/home/devbox/.local/state` | rw |
+| host clipboard sessions | `/attachments` | ro |
 | state directory | same host path | rw |
 | config directory | same host path | rw |
-| devbox home volume | `/home/devbox` | rw |
 | host rootless Podman socket | `/run/podman/podman.sock` | rw |
+| tmpfs | `/tmp` | rw (ephemeral) |
 
-The devbox container uses `--userns=keep-id`, host UID/GID, and
-`--security-opt label=disable`; it does not mount the host home directory.
+The devbox root filesystem is read-only. It uses `--userns=keep-id`, host
+UID/GID, `--security-opt label=disable`, and `--security-opt no-new-privileges`;
+it does not mount the host home directory. The devbox image also includes
+clipboard shims (`/opt/recens/bin/xclip`, `/opt/recens/bin/wl-paste`) that proxy
+to the session helper socket, and an `/opt/recens/bin/opencode` wrapper that
+refuses to launch opencode outside the projects root.
 
 ## Optional toolboxes
 

@@ -11,6 +11,7 @@ from .config import Paths
 from .database import dev_db_url, ensure_app_databases, pg_ip
 from .network import ensure_core_networks, ensure_volume
 from .podman import Podman
+from .session_helper import init_session, sessions_root
 from .state import labels, resource_name, set_resource, short_install
 from .util import RecensError, ensure_dir, run
 
@@ -108,6 +109,98 @@ def _container_has_provider_keys(podman: Podman, ref: str) -> bool:
     return bool(providers.provider_env_names_in_values([str(value) for value in env]))
 
 
+def _devbox_state_volumes(podman: Podman, manifest: Dict[str, Any]) -> Dict[str, str]:
+    volumes: Dict[str, str] = {}
+    state_kinds = {
+        "devbox_config": (".config/opencode", "devbox-config"),
+        "devbox_chromium": (".config/chromium", "devbox-chromium"),
+        "devbox_data": (".local/share/opencode", "devbox-data"),
+        "devbox_cache": (".cache", "devbox-cache"),
+        "devbox_state_dir": (".local/state", "devbox-state"),
+    }
+    for key, (_relative, kind) in state_kinds.items():
+        volumes[key] = ensure_volume(
+            podman,
+            manifest,
+            key=key,
+            name=resource_name(manifest, kind),
+            label_kind=kind,
+        )
+    return volumes
+
+
+def _migrate_legacy_devbox_state(
+    podman: Podman,
+    manifest: Dict[str, Any],
+    image_id: str,
+    volumes: Dict[str, str],
+) -> None:
+    core = manifest.setdefault("core", {})
+    if core.get("devbox_state_migrated"):
+        return
+    legacy = (core.get("volumes") or {}).get("devbox_home")
+    old_volume = legacy.get("id") if isinstance(legacy, dict) else None
+    if not old_volume or not podman.exists("volume", old_volume):
+        return
+    script = (
+        "set -e; "
+        "for pair in "
+        "'.config/opencode:/home/devbox/.config/opencode' "
+        "'.config/chromium:/home/devbox/.config/chromium' "
+        "'.local/share/opencode:/home/devbox/.local/share/opencode' "
+        "'.cache:/home/devbox/.cache' "
+        "'.local/state:/home/devbox/.local/state'; do "
+        "src=/old/${pair%%:*}; dst=${pair##*:}; "
+        "mkdir -p \"$dst\"; "
+        "if [ -d \"$src\" ]; then cp -a \"$src/.\" \"$dst/\" 2>/dev/null || true; fi; "
+        "done"
+    )
+    args = [
+        "run",
+        "--rm",
+        "--pull=never",
+        "--network",
+        "none",
+        "--userns=keep-id",
+        "--user",
+        f"{os.getuid()}:{os.getgid()}",
+        "--security-opt",
+        "label=disable",
+        "--entrypoint",
+        "/bin/sh",
+        "--volume",
+        f"{old_volume}:/old:ro",
+        "--volume",
+        f"{volumes['devbox_config']}:/home/devbox/.config/opencode",
+        "--volume",
+        f"{volumes['devbox_chromium']}:/home/devbox/.config/chromium",
+        "--volume",
+        f"{volumes['devbox_data']}:/home/devbox/.local/share/opencode",
+        "--volume",
+        f"{volumes['devbox_cache']}:/home/devbox/.cache",
+        "--volume",
+        f"{volumes['devbox_state_dir']}:/home/devbox/.local/state",
+        image_id,
+        "-c",
+        script,
+    ]
+    proc = podman.run(args, check=False, timeout=120)
+    if proc.returncode == 0:
+        core["devbox_state_migrated"] = True
+        eventlog.emit(
+            "action",
+            message="migrated legacy devbox opencode state to split volumes",
+            data={"legacy_volume": old_volume},
+        )
+    else:
+        eventlog.emit(
+            "warning",
+            level="warn",
+            message="could not migrate legacy devbox opencode state; continuing with fresh state",
+            data={"legacy_volume": old_volume},
+        )
+
+
 def ensure_devbox(
     paths: Paths,
     manifest: Dict[str, Any],
@@ -115,13 +208,11 @@ def ensure_devbox(
 ) -> str:
     devbox_net, _ = ensure_core_networks(podman, manifest)
     image_id = ensure_devbox_image(paths, manifest, podman)
-    home_volume = ensure_volume(
-        podman,
-        manifest,
-        key="devbox_home",
-        name=resource_name(manifest, "devbox-home"),
-        label_kind="devbox-home",
-    )
+    volumes = _devbox_state_volumes(podman, manifest)
+    sessions = sessions_root(paths, manifest)
+    ensure_dir(sessions, mode=0o700)
+    manifest.setdefault("core", {})["session_root"] = str(sessions)
+    _migrate_legacy_devbox_state(podman, manifest, image_id, volumes)
     name = resource_name(manifest, "devbox")
     recorded = manifest.get("core", {}).get("containers", {}).get("devbox")
     if recorded and podman.exists("container", recorded.get("id", "")):
@@ -150,6 +241,7 @@ def ensure_devbox(
     socket = host_socket()
     uid = os.getuid()
     gid = os.getgid()
+    host_projects = str(paths.projects_root.resolve())
     args = [
         "run",
         "-d",
@@ -165,16 +257,35 @@ def ensure_devbox(
         f"{uid}:{gid}",
         "--security-opt",
         "label=disable",
+        "--security-opt",
+        "no-new-privileges",
+        "--read-only",
         "--volume",
-        f"{paths.projects_root}:/projects",
+        f"{host_projects}:/projects",
+    ]
+    if host_projects != "/projects":
+        args.extend(["--volume", f"{host_projects}:{host_projects}"])
+    args.extend([
         "--volume",
-        f"{home_volume}:/home/devbox",
+        f"{volumes['devbox_config']}:/home/devbox/.config/opencode",
+        "--volume",
+        f"{volumes['devbox_chromium']}:/home/devbox/.config/chromium",
+        "--volume",
+        f"{volumes['devbox_data']}:/home/devbox/.local/share/opencode",
+        "--volume",
+        f"{volumes['devbox_cache']}:/home/devbox/.cache",
+        "--volume",
+        f"{volumes['devbox_state_dir']}:/home/devbox/.local/state",
+        "--volume",
+        f"{sessions}:/attachments:ro",
         "--volume",
         f"{paths.state_dir}:{paths.state_dir}",
         "--volume",
         f"{paths.config_dir}:{paths.config_dir}",
         "--volume",
         f"{socket}:/run/podman/podman.sock",
+        "--tmpfs",
+        "/tmp:rw,nosuid,nodev,size=256m",
         "--env",
         "HOME=/home/devbox",
         "--env",
@@ -182,14 +293,14 @@ def ensure_devbox(
         "--env",
         f"RECENS_STATE={paths.state_dir}",
         "--env",
-        f"RECENS_PROJECTS_ROOT={paths.projects_root}",
+        f"RECENS_PROJECTS_ROOT={host_projects}",
         "--env",
         "RECENS_CLIENT_PROJECTS_ROOT=/projects",
         "--env",
         "RECENS_IN_DEVBOX=1",
         "--env",
         "CONTAINER_HOST=unix:///run/podman/podman.sock",
-    ]
+    ])
     for key, value in labels(manifest, "devbox").items():
         args.extend(["--label", f"{key}={value}"])
     args.append(image_id)
@@ -242,6 +353,10 @@ def work(
         message=f"work session started for {slug}",
         data={"providers": providers.present_slugs(), "project": app["path"], "model": model},
     )
+    helper = init_session(paths, manifest)
+    if helper is not None:
+        helper.start()
+        child_env["RECENS_CLIPBOARD_SOCKET"] = str(helper.socket_path)
     rc = 0
     try:
         opencode_argv = ["opencode"] + (["--model", model] if model else [])
@@ -257,6 +372,8 @@ def work(
             rc = proc.returncode
         else:
             args = ["exec", "-it", "--env", "DATABASE_URL"]
+            if helper is not None:
+                args.extend(["--env", f"RECENS_CLIPBOARD_SOCKET={helper.socket_path}"])
             for name in present:
                 args.extend(["--env", name])
             args.extend(
@@ -276,6 +393,8 @@ def work(
             )
             rc = proc.returncode
     finally:
+        if helper is not None:
+            helper.stop()
         leaks = leakguard.scan_tree(project, list(present.values()))
         if leaks:
             message = leakguard.format_leak_warning(f"project '{slug}'", leaks)
@@ -334,9 +453,19 @@ def open_session(
         scan_root = paths.project_path(rel_text)
         container_workdir = str(resolved) if paths.in_devbox else f"/projects/{rel_text}" if rel_text else "/projects"
     else:
-        rel_text = ""
-        scan_root = paths.project_path("")
-        container_workdir = str(paths.client_projects_root) if paths.in_devbox else "/projects"
+        try:
+            cwd = Path.cwd().resolve()
+            rel = cwd.relative_to(root_client)
+        except (OSError, ValueError) as exc:
+            raise RecensError(
+                f"current working directory must be inside the projects root {paths.client_projects_root}; "
+                "cd under it or pass an explicit PATH argument"
+            ) from exc
+        rel_text = rel.as_posix()
+        if rel_text == ".":
+            rel_text = ""
+        scan_root = paths.project_path(rel_text)
+        container_workdir = str(cwd) if paths.in_devbox else f"/projects/{rel_text}" if rel_text else "/projects"
 
     child_env = providers.sanitized_env()
     child_env.update(present)
@@ -349,6 +478,10 @@ def open_session(
             "model": model,
         },
     )
+    helper = init_session(paths, manifest)
+    if helper is not None:
+        helper.start()
+        child_env["RECENS_CLIPBOARD_SOCKET"] = str(helper.socket_path)
     rc = 0
     try:
         opencode_argv = ["opencode"] + (["--model", model] if model else [])
@@ -364,6 +497,8 @@ def open_session(
             rc = proc.returncode
         else:
             args = ["exec", "-it"]
+            if helper is not None:
+                args.extend(["--env", f"RECENS_CLIPBOARD_SOCKET={helper.socket_path}"])
             for name in present:
                 args.extend(["--env", name])
             args.extend(["--workdir", container_workdir, container, *opencode_argv])
@@ -376,6 +511,8 @@ def open_session(
             )
             rc = proc.returncode
     finally:
+        if helper is not None:
+            helper.stop()
         leaks = leakguard.scan_tree(Path(scan_root), list(present.values()))
         if leaks:
             message = leakguard.format_leak_warning(

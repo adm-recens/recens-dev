@@ -7,7 +7,8 @@
   "plugin": [
     "/opt/opencode/plugins/caveman.js",
     "/opt/opencode/plugins/graphify.js",
-    "/opt/opencode/node_modules/superpowers"
+    "/opt/opencode/node_modules/superpowers",
+    "/opt/opencode/plugins/harness-approval.js"
   ],
   "skills": [
     "/opt/opencode/skills/engineering",
@@ -22,6 +23,7 @@
         "command": [
           "node",
           "/opt/opencode/node_modules/@modelcontextprotocol/server-filesystem/dist/index.js",
+          "--read-only",
           "/projects"
         ]
       },
@@ -50,5 +52,127 @@
         }
       }
     }
-  }
+  },
+  "agent": {
+    "plan": {
+      "permission": {
+        "edit": "ask"
+      }
+    }
+  },
+  "permission": {
+    "edit": {
+      "*": "ask"
+    },
+    "bash": {
+      "*": "ask",
+      "git status": "allow",
+      "git status *": "allow",
+      "git diff": "allow",
+      "git diff *": "allow",
+      "git log": "allow",
+      "git log *": "allow",
+      "git show": "allow",
+      "git show *": "allow",
+      "git rev-parse": "allow",
+      "git rev-parse *": "allow",
+      "git rev-list": "allow",
+      "git rev-list *": "allow",
+      "git describe": "allow",
+      "git describe *": "allow",
+      "git shortlog": "allow",
+      "git shortlog *": "allow",
+      "git blame": "allow",
+      "git blame *": "allow",
+      "git grep": "allow",
+      "git grep *": "allow",
+      "git ls-files": "allow",
+      "git ls-files *": "allow",
+      "git ls-tree": "allow",
+      "git ls-tree *": "allow",
+      "git stash list": "allow",
+      "git stash list *": "allow",
+      "git stash show": "allow",
+      "git stash show *": "allow",
+      "ls": "allow",
+      "ls *": "allow",
+      "pwd": "allow",
+      "pwd *": "allow",
+      "rg": "allow",
+      "rg *": "allow",
+      "grep": "allow",
+      "grep *": "allow",
+      "cat": "allow",
+      "cat *": "allow",
+      "head": "allow",
+      "head *": "allow",
+      "tail": "allow",
+      "tail *": "allow",
+      "wc": "allow",
+      "wc *": "allow",
+      "stat": "allow",
+      "stat *": "allow",
+      "file": "allow",
+      "file *": "allow",
+      "realpath": "allow",
+      "realpath *": "allow",
+      "readlink": "allow",
+      "readlink *": "allow",
+      "dirname": "allow",
+      "dirname *": "allow",
+      "basename": "allow",
+      "basename *": "allow",
+      "which": "allow",
+      "which *": "allow",
+      "whereis": "allow",
+      "whereis *": "allow",
+      "type": "allow",
+      "type *": "allow",
+      "id": "allow",
+      "id *": "allow",
+      "whoami": "allow",
+      "whoami *": "allow",
+      "uname": "allow",
+      "uname *": "allow",
+      "date": "allow",
+      "date *": "allow",
+      "echo": "allow",
+      "echo *": "allow",
+      "printf": "allow",
+      "printf *": "allow",
+      "tr": "allow",
+      "tr *": "allow",
+      "cut": "allow",
+      "cut *": "allow",
+      "od": "allow",
+      "od *": "allow",
+      "hexdump": "allow",
+      "hexdump *": "allow",
+      "column": "allow",
+      "column *": "allow",
+      "nl": "allow",
+      "nl *": "allow",
+      "sha256sum": "allow",
+      "sha256sum *": "allow",
+      "sha1sum": "allow",
+      "sha1sum *": "allow",
+      "md5sum": "allow",
+      "md5sum *": "allow",
+      "diff": "allow",
+      "diff *": "allow",
+      "cmp": "allow",
+      "cmp *": "allow",
+      "comm": "allow",
+      "comm *": "allow"
+    },
+    "external_directory": {
+      "*": "deny",
+      "/projects/**": "allow"
+    },
+    "webfetch": "ask",
+    "websearch": "ask",
+    "question": "allow",
+    "todowrite": "allow"
+  },
+  "formatter": false
 }

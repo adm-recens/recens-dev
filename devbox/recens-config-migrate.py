@@ -13,6 +13,7 @@ MANAGED_PLUGINS = [
     "/opt/opencode/plugins/caveman.js",
     "/opt/opencode/plugins/graphify.js",
     "/opt/opencode/node_modules/superpowers",
+    "/opt/opencode/plugins/harness-approval.js",
 ]
 MANAGED_SKILLS = [
     "/opt/opencode/skills/engineering",
@@ -20,6 +21,36 @@ MANAGED_SKILLS = [
     "/opt/opencode/skills/ui",
     "/opt/opencode/node_modules/superpowers/skills",
 ]
+ALLOWED_BASH_COMMANDS = [
+    "git status", "git diff", "git log", "git show",
+    "git rev-parse", "git rev-list", "git describe", "git shortlog",
+    "git blame", "git grep", "git ls-files", "git ls-tree",
+    "git stash list", "git stash show",
+    "ls", "pwd", "rg", "grep", "cat", "head", "tail", "wc",
+    "stat", "file", "realpath", "readlink", "dirname", "basename",
+    "which", "whereis", "type", "id", "whoami", "uname", "date",
+    "echo", "printf", "tr", "cut", "od", "hexdump", "column", "nl",
+    "sha256sum", "sha1sum", "md5sum", "diff", "cmp", "comm",
+]
+
+
+def _managed_permission() -> Dict[str, Any]:
+    bash: Dict[str, str] = {"*": "ask"}
+    for command in ALLOWED_BASH_COMMANDS:
+        bash[command] = "allow"
+        bash[command + " *"] = "allow"
+    return {
+        "edit": {"*": "ask"},
+        "bash": bash,
+        "external_directory": {"*": "deny", "/projects/**": "allow"},
+        "webfetch": "ask",
+        "websearch": "ask",
+        "question": "allow",
+        "todowrite": "allow",
+    }
+
+
+MANAGED_PERMISSION = _managed_permission()
 
 
 def _as_list(value: Any) -> list:
@@ -78,6 +109,13 @@ def _normalize_skills(config: Dict[str, Any]) -> bool:
     return True
 
 
+def _normalize_permissions(config: Dict[str, Any]) -> bool:
+    if config.get("permission") == MANAGED_PERMISSION:
+        return False
+    config["permission"] = json.loads(json.dumps(MANAGED_PERMISSION))
+    return True
+
+
 def migrate(user_path: Path, seed_path: Path) -> None:
     if not user_path.exists():
         user_path.parent.mkdir(parents=True, exist_ok=True)
@@ -114,6 +152,8 @@ def migrate(user_path: Path, seed_path: Path) -> None:
     if _normalize_plugin(config):
         changed = True
     if _normalize_skills(config):
+        changed = True
+    if _normalize_permissions(config):
         changed = True
     if not changed:
         return

@@ -8,7 +8,9 @@ from typing import Dict, List, Tuple
 from . import images, leakguard, providers
 from .apps import DESCRIPTOR_NAME, load_descriptor
 from .config import Paths, load_config
+from .launcher import launcher_on_path, launcher_path
 from .podman import Podman
+from .session_helper import clipboard_available
 from .state import load_manifest, load_secrets
 from .util import RecensError
 
@@ -73,6 +75,26 @@ def run_doctor(paths: Paths) -> Doctor:
             "no provider API key in host environment; export OPENROUTER_API_KEY, "
             "MOONSHOT_API_KEY, or GEMINI_API_KEY before 'recens work' or 'recens open'"
         )
+
+    launcher = launcher_path()
+    if not paths.in_devbox:
+        if launcher.is_symlink() or launcher.exists():
+            report.ok(f"launcher present: {launcher}")
+            if launcher_on_path():
+                report.ok("launcher directory is on PATH")
+            else:
+                report.warn(
+                    f"launcher directory {launcher.parent} is not on PATH; bare 'recens' may not work"
+                )
+        else:
+            report.warn("launcher not installed; run 'recens up' to create it")
+        if clipboard_available():
+            report.ok("host clipboard tools available for paste")
+        else:
+            report.warn(
+                "no host clipboard tool found (wl-paste/xclip/xsel); "
+                "clipboard paste of images/files is unavailable"
+            )
 
     try:
         podman = Podman()
@@ -162,6 +184,19 @@ def run_doctor(paths: Paths) -> Doctor:
             report.ok("devbox has the rootless Podman socket")
         else:
             report.fail("devbox does not mount the Podman socket")
+        if "/attachments" in destinations:
+            report.ok("devbox mounts read-only /attachments")
+        else:
+            report.warn("devbox does not mount /attachments; clipboard file import is unavailable")
+        if "/home/devbox" in destinations:
+            report.warn("devbox mounts the entire home directory; state should be limited to opencode subdirectories")
+        else:
+            report.ok("devbox does not mount a broad home volume")
+        host_config = item.get("HostConfig") or {}
+        if host_config.get("ReadonlyRootfs"):
+            report.ok("devbox root filesystem is read-only")
+        else:
+            report.warn("devbox root filesystem is writable; recreate it with 'recens up'")
         devbox_env = ((item.get("Config") or {}).get("Env") or [])
         if providers.provider_env_names_in_values([str(v) for v in devbox_env]):
             report.fail("devbox container contains provider keys; run 'recens up' to recreate it")

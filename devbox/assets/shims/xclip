@@ -1,0 +1,74 @@
+#!/usr/bin/env python3
+"""xclip shim for opencode — proxies clipboard reads to the host session helper."""
+import base64
+import json
+import os
+import socket
+import sys
+
+
+def rpc(payload):
+    path = os.environ.get("RECENS_CLIPBOARD_SOCKET")
+    if not path:
+        return None
+    try:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(5)
+        sock.connect(path)
+        sock.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+        data = b""
+        while b"\n" not in data and len(data) < 64 * 1024 * 1024:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+        sock.close()
+        return json.loads(data.split(b"\n", 1)[0].decode("utf-8"))
+    except Exception:
+        return None
+
+
+def main():
+    args = sys.argv[1:]
+    target = None
+    output = False
+    input_ = False
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "-selection" and i + 1 < len(args):
+            i += 2
+        elif a == "-t" and i + 1 < len(args):
+            target = args[i + 1]
+            i += 2
+        elif a == "-o":
+            output = True
+            i += 1
+        elif a == "-i":
+            input_ = True
+            i += 1
+        else:
+            i += 1
+
+    if input_ or not output:
+        return 1
+
+    if target and target.startswith("image/"):
+        resp = rpc({"op": "image", "mime": target})
+        if not resp or not resp.get("ok"):
+            return 1
+        try:
+            sys.stdout.buffer.write(base64.b64decode(resp.get("data", "")))
+        except Exception:
+            return 1
+        return 0
+
+    resp = rpc({"op": "text"})
+    if not resp or not resp.get("ok"):
+        return 1
+    sys.stdout.buffer.write(str(resp.get("text", "")).encode("utf-8"))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

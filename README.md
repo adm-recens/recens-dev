@@ -14,8 +14,14 @@ routing, and data do not belong here.
 
 - **Devbox** — one rootless container per installation with opencode (starting
   in Plan mode), pinned skills/plugins, MCP servers, Chromium, `podman-remote`,
-  and the `recens` CLI. Media/Android tools are intentionally not baked in;
-  `toolboxes/` holds placeholders for future on-demand containers.
+  and the `recens` CLI. The root filesystem is read-only; only the projects
+  root, minimal opencode state, harness state, and the Podman socket are
+  mounted. Writes require host approval in the opencode TUI. Media/Android tools
+  are intentionally not baked in; `toolboxes/` holds placeholders for future
+  on-demand containers.
+- **Host paste** — a session-scoped clipboard bridge lets text, images, PDFs,
+  and file-manager copies from the host be pasted into opencode chat; imported
+  files land in a read-only per-session inbox.
 - **Per-app testboxes** — immutable runtime images, one active testbox per
   application, reachable on loopback and an explicit LAN address.
 - **Shared PostgreSQL** — one container, no host-published port, per-app
@@ -46,6 +52,8 @@ routing, and data do not belong here.
   npm packages, and the static `podman-remote` client). Runtime operations do
   not fetch upstream code.
 - A phone, tablet, or second LAN machine to verify the LAN endpoint.
+- Optional host clipboard tools (`wl-paste` on Wayland, or `xclip`/`xsel` on
+  X11) for clipboard image/file paste; terminal text paste works without them.
 
 The harness does not install Podman or host packages. `recens doctor` reports
 missing prerequisites and the firewall rule to apply. Compose is not used.
@@ -63,6 +71,9 @@ LAN_IP=192.168.1.50   # replace with your host's LAN IPv4
 ./recens up --lan-address "$LAN_IP"
 ./recens doctor
 
+# `up` installs ~/.local/bin/recens so bare `recens` works from any folder
+# under ~/Projects (ensure ~/.local/bin is on PATH).
+
 # Create the projects root (and copy the sample app).
 mkdir -p ~/Projects
 cp -r examples/sampleapp ~/Projects/sampleapp
@@ -75,8 +86,10 @@ cp -r examples/sampleapp ~/Projects/sampleapp
 read -rsp "OpenRouter API key: " OPENROUTER_API_KEY && echo && export OPENROUTER_API_KEY
 ./recens work sampleapp
 
-# Open opencode without registering an application:
-./recens open
+# Open opencode from any folder under ~/Projects (bare `recens open` uses cwd):
+cd ~/Projects/sampleapp && recens open
+# or explicitly from the checkout:
+./recens open sampleapp
 ```
 
 Provider keys are read only from the host environment at `recens work`/`recens open`
@@ -121,7 +134,7 @@ and can be copied into the projects root to try the loop.
 | `recens prune [--yes]` | Preview/remove old harness-owned iteration images. |
 | `recens remove [--purge]` | Stop/remove harness containers and networks; `--purge` deletes owned data/images/state/logs. |
 | `recens work SLUG [--model PROVIDER/MODEL]` | Open opencode in the devbox on the app with its development database URL. |
-| `recens open [PATH] [--model PROVIDER/MODEL]` | Open opencode in the devbox without an application (`/projects` by default, or a path under the projects root). |
+| `recens open [PATH] [--model PROVIDER/MODEL]` | Open opencode in the devbox without an application. With no `PATH`, uses the current directory if it is under the projects root; otherwise errors. Explicit relative paths are resolved from the projects root. |
 | `recens version` | Print the harness version. |
 
 Run `recens <command> --help` for accepted flags. Common flags:
@@ -152,6 +165,14 @@ Run `recens <command> --help` for accepted flags. Common flags:
   deletes project directories.
 - Testboxes run non-root with a read-only rootfs, dropped capabilities, no host
   socket, and no source mount.
+- The devbox runs with a read-only rootfs, a minimal set of writable opencode
+  state volumes, the configured projects root (also at its host path), the
+  harness state/config, a read-only `/attachments` inbox, and the rootless
+  Podman socket; a wrapper refuses to launch opencode outside the projects
+  root. Opencode edit/write attempts ask the host user per path for the
+  session; shell commands use a read-only allowlist and ask otherwise. This is
+  tool-level approval plus filesystem confinement, not a hostile-agent jail:
+  the Podman socket still grants the host user's rootless-container authority.
 - Resources are resolved from the manifest and ownership labels using exact
   recorded IDs. Name-pattern cleanup and host-wide pruning are not used.
 - Secrets live outside Git under the state directory with restricted
@@ -175,11 +196,13 @@ python3 tests/integration.py --lan-address <host-lan-ip>
 ```
 
 The integration test uses a temporary state/projects root, starts a real devbox
-and PostgreSQL, deploys two applications, checks ingress and no-egress, tests
-database isolation, forces a failing deployment and checks rollback/snapshot
-restore, exercises pruning, verifies scoped removal, and checks that sentinel
-provider keys never reach logs, state, containers, images, or builds. It does
-not replace a real phone/laptop check on the LAN.
+and PostgreSQL, verifies the read-only devbox mounts, launcher creation, and
+opencode permission/read-only MCP configuration, deploys two applications,
+checks ingress and no-egress, tests database isolation, forces a failing
+deployment and checks rollback/snapshot restore, exercises pruning, verifies
+scoped removal, and checks that sentinel provider keys never reach logs, state,
+containers, images, or builds. It does not replace a real phone/laptop check on
+the LAN or an interactive TUI paste check.
 
 ## Repository layout
 
