@@ -4,6 +4,9 @@ mkdir -p "$HOME/.config/opencode" "$HOME/.local/share/opencode" "$HOME/.cache" "
 if [ ! -f "$HOME/.config/opencode/opencode.json" ]; then
     cp /opt/opencode/opencode.json "$HOME/.config/opencode/opencode.json"
 fi
+python3 /opt/opencode/recens-config-migrate.py \
+    "$HOME/.config/opencode/opencode.json" \
+    /opt/opencode/opencode.json
 if [ "$#" -eq 0 ]; then
     set -- sleep infinity
 fi

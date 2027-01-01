@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import json
 import secrets
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
+from . import leakguard
 from .apps import load_descriptor
 from .config import Paths
 from .podman import Podman
@@ -62,6 +64,8 @@ def build_iteration(
     manifest: Dict[str, Any],
     podman: Podman,
     slug: str,
+    *,
+    on_phase: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
     app = manifest["apps"].get(slug)
     if app is None:
@@ -73,9 +77,16 @@ def build_iteration(
     if descriptor["slug"] != slug:
         raise RecensError("descriptor slug changed; application identity is immutable")
     project_dir, context_path, dockerfile_path = _resolve_runtime_paths(paths, app, descriptor)
+    leaks = leakguard.check_build_context(context_path, dockerfile_path, descriptor)
+    if leaks:
+        raise RecensError(
+            "refusing to build: " + leakguard.format_leak_warning(f"the build context for {slug}", leaks)
+        )
     iteration_id = _new_iteration_id(app)
     tag = f"recens-{slug}:{iteration_id}"
     label_map = labels(manifest, "image", slug=slug, iteration=iteration_id)
+    if on_phase:
+        on_phase("building")
     image_id = podman.build(
         context=str(context_path),
         dockerfile=str(dockerfile_path),
@@ -83,6 +94,15 @@ def build_iteration(
         tag=tag,
         labels=label_map,
     )
+    item = podman.inspect("image", image_id) or {}
+    image_text = json.dumps(item, sort_keys=True)
+    if leakguard.check_image_text(image_text):
+        podman.run(["image", "rm", image_id], check=False)
+        raise RecensError(
+            "built image contains provider key material; removed the image and refused to record the iteration"
+        )
+    if on_phase:
+        on_phase("recording")
     rev, dirty = _git_info(project_dir)
     record = {
         "id": iteration_id,

@@ -5,7 +5,7 @@ import shutil
 from pathlib import Path
 from typing import Dict, List, Tuple
 
-from . import images
+from . import images, leakguard, providers
 from .apps import DESCRIPTOR_NAME, load_descriptor
 from .config import Paths, load_config
 from .podman import Podman
@@ -61,6 +61,18 @@ def run_doctor(paths: Paths) -> Doctor:
         report.ok(f"LAN address configured: {config['lan_address']}")
     else:
         report.warn("no LAN address configured; LAN exposure is unavailable")
+    provider_labels = providers.present_labels()
+    if provider_labels:
+        report.ok(
+            "provider keys in host environment: "
+            + ", ".join(provider_labels)
+            + " (values hidden)"
+        )
+    else:
+        report.warn(
+            "no provider API key in host environment; export OPENROUTER_API_KEY, "
+            "MOONSHOT_API_KEY, or GEMINI_API_KEY before 'recens work'"
+        )
 
     try:
         podman = Podman()
@@ -100,6 +112,24 @@ def run_doctor(paths: Paths) -> Doctor:
             report.fail(f"secrets permissions are too broad: {oct(mode)}")
     except OSError:
         pass
+    if paths.logs_dir.exists():
+        try:
+            mode = os.stat(str(paths.logs_dir)).st_mode & 0o777
+            if mode & 0o077 == 0:
+                report.ok(f"event log directory permissions: {oct(mode)}")
+            else:
+                report.warn(f"event log directory permissions are broader than 0700: {oct(mode)}")
+        except OSError:
+            pass
+    if paths.log_file.exists():
+        try:
+            mode = os.stat(str(paths.log_file)).st_mode & 0o777
+            if mode & 0o077 == 0:
+                report.ok("event log permissions: 0600")
+            else:
+                report.warn(f"event log permissions are broader than 0600: {oct(mode)}")
+        except OSError:
+            pass
 
     capability = manifest.get("capability") or {}
     if capability.get("mode") in ("direct", "ingress"):
@@ -132,6 +162,11 @@ def run_doctor(paths: Paths) -> Doctor:
             report.ok("devbox has the rootless Podman socket")
         else:
             report.fail("devbox does not mount the Podman socket")
+        devbox_env = ((item.get("Config") or {}).get("Env") or [])
+        if providers.provider_env_names_in_values([str(v) for v in devbox_env]):
+            report.fail("devbox container contains provider keys; run 'recens up' to recreate it")
+        else:
+            report.ok("devbox container has no provider keys")
     else:
         report.fail("devbox container is not running")
     pg_id = manifest.get("core", {}).get("containers", {}).get("postgres", {}).get("id")
@@ -151,6 +186,11 @@ def run_doctor(paths: Paths) -> Doctor:
         path = paths.project_path(app["path"])
         if path.is_dir():
             report.ok(f"{slug}: project path exists")
+            leaks = leakguard.scan_for_provider_leaks(path)
+            if leaks:
+                report.warn(leakguard.format_leak_warning(f"project '{slug}'", leaks))
+            else:
+                report.ok(f"{slug}: no provider key material detected in project files")
         else:
             report.fail(f"{slug}: project path missing: {path}")
         try:

@@ -14,13 +14,14 @@ from typing import Any, Dict, List, Optional
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from recens_dev import images
+from recens_dev import images, providers
 from recens_dev.ingress import host_default_gateway, probe_egress
 from recens_dev.network import host_http_ok, host_python_json
 from recens_dev.podman import Podman
 from recens_dev.state import resource_name
 
 MARKER = ".recens-integration-test"
+PROVIDER_SENTINEL = "recens-integration-provider-sentinel-123456"
 
 
 class Integration:
@@ -32,6 +33,9 @@ class Integration:
         self.state = root / "state"
         self.config = root / "config.json"
         self.env = os.environ.copy()
+        for key in providers.PROVIDER_ENV_VARS:
+            self.env.pop(key, None)
+        self.env["OPENROUTER_API_KEY"] = PROVIDER_SENTINEL
         self.env.update(
             {
                 "RECENS_CONFIG": str(self.config),
@@ -107,13 +111,34 @@ class Integration:
 
     def run(self) -> None:
         self.prepare()
-        self.cli(["up"])
+        up_proc = self.cli(["up"])
+        assert "1. Done -- " in up_proc.stderr and "2. Now  -- " in up_proc.stderr and "3. Next -- " in up_proc.stderr, up_proc.stderr
+        assert PROVIDER_SENTINEL not in up_proc.stdout + up_proc.stderr
         manifest = self.manifest()
         lan = manifest["capability"].get("lan_address")
         assert lan, "capability probe did not record a LAN address"
         assert manifest["core"]["containers"].get("devbox"), "devbox not created"
         devbox_id = manifest["core"]["containers"]["devbox"]["id"]
         assert self.podman.container_running(devbox_id), "devbox is not running"
+        rules_check = self.podman.exec_capture(
+            devbox_id,
+            [
+                "python3",
+                "-c",
+                (
+                    "import json; "
+                    "c=json.load(open('/home/devbox/.config/opencode/opencode.json')); "
+                    "assert 'model' not in c; "
+                    "assert '/opt/opencode/harness-rules.md' in c.get('instructions', []); "
+                    "open('/opt/opencode/harness-rules.md').read()"
+                ),
+            ],
+            check=False,
+        )
+        assert rules_check.returncode == 0, (
+            "devbox global harness rules or config migration missing: "
+            + rules_check.stderr.decode("utf-8", "replace")
+        )
 
         # Unrelated resource that must survive every harness operation.
         self.unrelated = f"recens-it-unrelated-{os.getpid()}"
@@ -154,6 +179,56 @@ class Integration:
         self.assert_health(port2, lan)
         items = self.http_json(f"http://{lan}:{port1}/items")
         assert items["items"] and items["items"][0]["name"] == "seed", items
+
+        # Progress/event log/history and provider-key leak checks.
+        history = self.cli(["history", "--limit", "400"])
+        assert "step.start" in history.stdout and "cli.finish" in history.stdout, history.stdout
+        assert PROVIDER_SENTINEL not in history.stdout
+        history_json = self.cli(["history", "--limit", "20", "--json"])
+        for line in history_json.stdout.strip().splitlines():
+            record = json.loads(line)
+            assert PROVIDER_SENTINEL not in json.dumps(record)
+        logs_text = "".join(
+            path.read_text(encoding="utf-8", errors="replace")
+            for path in (self.state / "logs").glob("events.jsonl*")
+        )
+        assert "command" in logs_text and PROVIDER_SENTINEL not in logs_text
+        for path in self.state.rglob("*"):
+            if path.is_file():
+                assert PROVIDER_SENTINEL not in path.read_text(encoding="utf-8", errors="ignore"), str(path)
+        for container in [
+            *(item["id"] for item in manifest["core"].get("containers", {}).values()),
+            *(app["resources"]["testbox"]["id"] for app in (app1, app2)),
+            *(app["resources"].get("ingress", {}).get("id", "") for app in (app1, app2)),
+        ]:
+            if not container:
+                continue
+            inspected = self.podman.inspect("container", container) or {}
+            assert PROVIDER_SENTINEL not in json.dumps(inspected), f"provider key in container {container}"
+        image_id = manifest["apps"]["sampleapp"]["iterations"][app1["current_iteration"]]["image_id"]
+        inspected_image = self.podman.inspect("image", image_id) or {}
+        assert PROVIDER_SENTINEL not in json.dumps(inspected_image), "provider key in built image"
+
+        # A key leaked into the build context is refused without printing the value.
+        leak_path = self.projects / "sampleapp" / "leak-test.txt"
+        leak_path.write_text(PROVIDER_SENTINEL + "\n", encoding="utf-8")
+        try:
+            refused = self.cli(["build", "sampleapp"], check=False)
+            assert refused.returncode != 0, "build accepted a leaked key in its context"
+            assert PROVIDER_SENTINEL not in refused.stdout + refused.stderr
+            assert "leak-test.txt" in refused.stderr, refused.stderr
+        finally:
+            leak_path.unlink()
+
+        # work preflight fails clearly when no provider key is present.
+        saved_key = self.env.pop("OPENROUTER_API_KEY")
+        try:
+            no_key = self.cli(["work", "sampleapp"], check=False)
+            assert no_key.returncode != 0
+            assert "no provider API key" in no_key.stderr, no_key.stderr
+            assert PROVIDER_SENTINEL not in no_key.stderr
+        finally:
+            self.env["OPENROUTER_API_KEY"] = saved_key
 
         # Testbox isolation: no source/socket, read-only, non-root.
         testbox = self.podman.inspect("container", app1["resources"]["testbox"]["id"]) or {}
@@ -283,6 +358,7 @@ class Integration:
         self.cli(["remove", "--purge", "--yes"])
         assert self.podman.exists("container", self.unrelated), "unrelated container was removed by purge"
         assert not (self.state / "manifest.json").exists(), "purge left the manifest"
+        assert not (self.state / "logs").exists(), "purge left the event logs"
         assert not self.podman.exists("volume", resource_name(before, "pgdata")), "purge left pgdata"
         print("integration checks passed")
         print(json.dumps({"lan": lan, "port": port1, "capability": before["capability"]["mode"]}, indent=2))

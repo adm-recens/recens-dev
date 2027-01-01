@@ -26,6 +26,12 @@ routing, and data do not belong here.
   explicit reset/snapshot/restore.
 - **Owned state** — a manifest, ownership labels, and exact-ID cleanup. No
   Compose, no image registry, no daemon, no host-wide pruning.
+- **Clear operations** — a plain 3-line `Done / Now / Next` progress display,
+  a complete redacted JSONL event log (`recens history`), and idempotent
+  reboot resume through `recens up`.
+- **Safer AI credentials** — only `OPENROUTER_API_KEY`, `MOONSHOT_API_KEY`,
+  and `GEMINI_API_KEY` from the host environment, forwarded only into a
+  `recens work` session; never persisted, logged, or copied into builds.
 
 ## Requirements
 
@@ -56,8 +62,15 @@ cd recens-dev
 ./recens test myapp
 ./recens status
 
+# Export one of the supported provider keys in the host environment.
+export OPENROUTER_API_KEY=...
 ./recens work myapp
 ```
+
+Provider keys are read only from the host environment at `recens work` time.
+The harness never writes them to config, state, logs, images, or project files.
+After a host reboot, run `./recens up` again to resume the stored installation.
+
 
 `recens app add` requires the project to be under the configured projects root
 and to contain a `recens.json` descriptor. See
@@ -74,7 +87,8 @@ and can be copied into the projects root to try the loop.
 |---|---|
 | `recens up [--reprobe]` | Ensure core networks, PostgreSQL, devbox, network capability, and registered apps are running. Idempotent. |
 | `recens status` | Show installation, capability, core containers, and app URLs/state. |
-| `recens doctor` | Read-only prerequisite, state, mount, image, database, and firewall checks. |
+| `recens doctor` | Read-only prerequisite, state, mount, image, database, firewall, provider-key presence, and project leak checks. |
+| `recens history [--limit N] [--app SLUG] [--json]` | Show recent harness event log entries (redacted). |
 | `recens app add PATH` | Register a project under the projects root. |
 | `recens app remove SLUG [--purge]` | Remove an app's containers/network/images; preserve DB/data unless `--purge`. |
 | `recens app list` | List registered applications. |
@@ -122,7 +136,10 @@ Run `recens <command> --help` for accepted flags. Common flags:
 - Resources are resolved from the manifest and ownership labels using exact
   recorded IDs. Name-pattern cleanup and host-wide pruning are not used.
 - Secrets live outside Git under the state directory with restricted
-  permissions.
+  permissions. Harness event logs contain no secrets and redact known values;
+  provider keys are host-environment only and are stripped from build, deploy,
+  test, and testbox environments. Builds refuse to run if a present key value
+  is found in the build context.
 
 The devbox holds the host user's rootless Podman socket so opencode can build
 and deploy iterations. That grants the host user's rootless-container
@@ -141,8 +158,9 @@ python3 tests/integration.py --lan-address <host-lan-ip>
 The integration test uses a temporary state/projects root, starts a real devbox
 and PostgreSQL, deploys two applications, checks ingress and no-egress, tests
 database isolation, forces a failing deployment and checks rollback/snapshot
-restore, exercises pruning, and verifies scoped removal. It does not replace a
-real phone/laptop check on the LAN.
+restore, exercises pruning, verifies scoped removal, and checks that sentinel
+provider keys never reach logs, state, containers, images, or builds. It does
+not replace a real phone/laptop check on the LAN.
 
 ## Repository layout
 

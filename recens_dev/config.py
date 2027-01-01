@@ -36,6 +36,8 @@ class Paths:
     secrets_file: Path
     generated_dir: Path
     snapshots_dir: Path
+    logs_dir: Path
+    log_file: Path
     lock_file: Path
     projects_root: Path
     client_projects_root: Path
@@ -47,6 +49,7 @@ class Paths:
         ensure_dir(self.state_dir)
         ensure_dir(self.generated_dir)
         ensure_dir(self.snapshots_dir)
+        ensure_dir(self.logs_dir)
 
     def ensure_config_dir(self) -> None:
         ensure_dir(self.config_dir)
@@ -112,6 +115,8 @@ def config_paths(
         secrets_file=state_dir / "secrets.json",
         generated_dir=state_dir / "generated",
         snapshots_dir=state_dir / "snapshots",
+        logs_dir=state_dir / "logs",
+        log_file=state_dir / "logs" / "events.jsonl",
         lock_file=state_dir / ".lock",
         projects_root=host_root,
         client_projects_root=client_root,

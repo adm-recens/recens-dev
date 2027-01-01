@@ -5,8 +5,11 @@ import os
 import shlex
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from . import eventlog, providers, redaction
 
 
 class RecensError(Exception):
@@ -26,28 +29,71 @@ def run(
     env: Optional[Dict[str, str]] = None,
     timeout: Optional[float] = None,
     cwd: Optional[str] = None,
+    allow_provider_env: bool = False,
 ) -> subprocess.CompletedProcess:
+    child_env = providers.child_env(env, include_provider=allow_provider_env)
+    started = time.monotonic()
     try:
         proc = subprocess.run(
             list(argv),
             input=input_data,
             stdout=subprocess.PIPE if capture else None,
             stderr=subprocess.PIPE if capture else None,
-            env=env,
+            env=child_env,
             timeout=timeout,
             cwd=cwd,
         )
     except FileNotFoundError as exc:
-        raise RecensError(f"command not found: {argv[0]}") from exc
+        elapsed = (time.monotonic() - started) * 1000.0
+        message = f"command not found: {argv[0]}"
+        eventlog.command_event(
+            argv,
+            returncode=-1,
+            duration_ms=elapsed,
+            error=message,
+            input_bytes=len(input_data) if input_data is not None else None,
+            captured=capture,
+        )
+        raise RecensError(message) from exc
+    except subprocess.TimeoutExpired as exc:
+        elapsed = (time.monotonic() - started) * 1000.0
+        message = f"command timed out after {timeout}s: {shell_join(redaction.redact_argv(argv))}"
+        eventlog.command_event(
+            argv,
+            returncode=-1,
+            duration_ms=elapsed,
+            error=message,
+            input_bytes=len(input_data) if input_data is not None else None,
+            captured=capture,
+        )
+        raise RecensError(message) from exc
+    elapsed = (time.monotonic() - started) * 1000.0
+    out = _decode(getattr(proc, "stdout", None))
+    err = _decode(getattr(proc, "stderr", None))
+    detail = redaction.redact_text((err or out or "").strip())
     if check and proc.returncode != 0:
-        out = _decode(getattr(proc, "stdout", None))
-        err = _decode(getattr(proc, "stderr", None))
-        detail = (err or out or "").strip()
-        cmd = " ".join(shlex.quote(str(a)) for a in argv)
-        raise RecensError(
+        cmd = shell_join(redaction.redact_argv(argv))
+        message = (
             f"command failed ({proc.returncode}): {cmd}"
             + (f"\n{detail}" if detail else "")
         )
+        eventlog.command_event(
+            argv,
+            returncode=proc.returncode,
+            duration_ms=elapsed,
+            error=detail or message,
+            input_bytes=len(input_data) if input_data is not None else None,
+            captured=capture,
+        )
+        raise RecensError(message)
+    eventlog.command_event(
+        argv,
+        returncode=proc.returncode,
+        duration_ms=elapsed,
+        error=detail if proc.returncode != 0 else None,
+        input_bytes=len(input_data) if input_data is not None else None,
+        captured=capture,
+    )
     return proc
 
 

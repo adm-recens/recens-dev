@@ -69,6 +69,18 @@ harness.
 - HTTP is sufficient for the initial LAN development loop. Production TLS,
   authentication, and a shared production ingress belong to the App Store
   deployment, not the testbox.
+- End-user progress is a plain numbered 3-line display (`Done`, `Now`, `Next`)
+  on stderr; full detail goes to the harness event log (`<state>/logs/`).
+  Every CLI action, step, and subprocess is logged in redacted JSONL with
+  rotation; `recens history` reads it.
+- Provider keys are host-environment only (`OPENROUTER_API_KEY`,
+  `MOONSHOT_API_KEY`, `GEMINI_API_KEY`), forwarded by variable name only for a
+  `recens work` session; never persisted, logged, or passed to builds/testboxes.
+  Build/deploy guards refuse leaked keys; `work`/`doctor` scan projects by path.
+- opencode uses the provider default model (no fixed model in config) and loads
+  a baked global harness-rules file in every project. The rules require explicit
+  user confirmation before commit, a meaningful commit message, never pushing,
+  and stopping/reporting leaks/failed migrations instead of bypassing safeguards.
 
 ## Runtime shape
 
@@ -133,9 +145,14 @@ and unowned state. Do not repeat these:
 
 Implementation exists in this directory:
 
-- `recens` CLI (Python 3 standard library) with `up`, `status`, `doctor`,
-  `app`, `build`, `deploy`, `test`, `rollback`, `db`, `logs`, `prune`,
-  `remove`, and `work`.
+- `recens` CLI (Python 3 standard library, version `0.1.1`) with `up`, `status`,
+  `doctor`, `history`, `app`, `build`, `deploy`, `test`, `rollback`, `db`,
+  `logs`, `prune`, `remove`, and `work`.
+- 3-line progress display, JSONL event log with redaction/rotation, and
+  `history` command; `up` resumes stored state after host reboot.
+- Host-env-only provider keys for OpenRouter/Moonshot/Gemini with session-only
+  forwarding, build/deploy leak guards, post-`work`/`doctor` project scans, and
+  baked global harness rules for every opencode project.
 - `recens.json` project descriptor; per-app `runtime` builds; immutable
   iterations with retention and rollback.
 - Pinned devbox image (opencode, vendored skills/plugins, MCP servers, static
@@ -157,5 +174,9 @@ All decisions below remain in force.
 - Prefer deleting a requirement to adding a subsystem for it.
 - Never add a feature without a clean-host acceptance case.
 - Keep secrets out of Git; keep generated state out of the repository.
-- Do not commit unless the user explicitly asks.
+- Do not commit or push unless the user explicitly confirms. When asked to
+  commit, write a meaningful message describing what was improved, updated, or
+  fixed; never push - always leave pushing to the user.
+- Never print or persist provider keys/secrets; keep generated state and logs
+  out of the repository.
 - Update this file and `PLAN.md` when a decision changes.

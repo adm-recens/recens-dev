@@ -4,9 +4,9 @@ import os
 import re
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from . import ingress, network
+from . import ingress, leakguard, network
 from .apps import (
     descriptor_for_iteration,
     ingress_name,
@@ -166,6 +166,11 @@ def _start_testbox(
     if not image_id or not podman.image_id(image_id):
         raise RecensError(f"image for iteration {iteration_id} is missing")
     descriptor = record["descriptor"]
+    leaks = leakguard.descriptor_secret_paths(descriptor, leakguard.present_values())
+    if leaks:
+        raise RecensError(
+            "refusing to start testbox: descriptor contains secret material: " + ", ".join(leaks)
+        )
     runtime = descriptor["runtime"]
     name = testbox_name(manifest, app)
     _remove_named_if_owned(manifest, podman, name)
@@ -454,7 +459,12 @@ def deploy_iteration(
     iteration: Optional[str] = None,
     fresh_db: bool = False,
     run_smoke: bool = True,
+    on_phase: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
+    def phase(name: str) -> None:
+        if on_phase:
+            on_phase(name)
+
     app = get_app(manifest, slug)
     if app.get("pending"):
         _recover_pending(paths, manifest, secrets, podman, app)
@@ -469,6 +479,7 @@ def deploy_iteration(
     if not target.get("image_id") or not podman.image_id(target["image_id"]):
         raise RecensError(f"image for iteration {iteration} is missing")
     old_current = app.get("current_iteration")
+    phase("prepare")
     _, app_network, edge_network, pg_host = prepare_app(paths, manifest, secrets, podman, app)
     safety = _safety_snapshot(paths, manifest, podman, app, f"pre-{iteration}")
     app["pending"] = {
@@ -482,10 +493,12 @@ def deploy_iteration(
     try:
         stop_active(manifest, podman, app)
         if fresh_db:
+            phase("database")
             reset_test_database(manifest, app, podman)
         env = _base_env(app, target["descriptor"], secrets, pg_host)
         db = target["descriptor"].get("database") or {}
         if db.get("migrate"):
+            phase("migrate")
             _run_image_command(
                 podman,
                 target["image_id"],
@@ -496,6 +509,7 @@ def deploy_iteration(
                 "migration",
             )
         if fresh_db and db.get("seed"):
+            phase("seed")
             _run_image_command(
                 podman,
                 target["image_id"],
@@ -505,6 +519,7 @@ def deploy_iteration(
                 list(db["seed"]),
                 "seed",
             )
+        phase("activate")
         _activate(
             paths,
             manifest,
@@ -519,6 +534,7 @@ def deploy_iteration(
             lan_address=lan,
             run_smoke=run_smoke,
         )
+        phase("record")
         record = _image_for(app, iteration)
         record["status"] = "deployed"
         record["deployed_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -530,6 +546,7 @@ def deploy_iteration(
         _prune_snapshots(paths, slug)
         return record
     except Exception as exc:  # noqa: BLE001
+        phase("rollback")
         save_manifest(paths, manifest)
         try:
             _rollback_failed(paths, manifest, secrets, podman, app)
@@ -546,7 +563,12 @@ def rollback_iteration(
     slug: str,
     *,
     iteration: Optional[str] = None,
+    on_phase: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
+    def phase(name: str) -> None:
+        if on_phase:
+            on_phase(name)
+
     app = get_app(manifest, slug)
     if app.get("pending"):
         _recover_pending(paths, manifest, secrets, podman, app)
@@ -563,6 +585,7 @@ def rollback_iteration(
     target = _image_for(app, target_id)
     if not target.get("image_id") or not podman.image_id(target["image_id"]):
         raise RecensError(f"image for iteration {target_id} is missing")
+    phase("prepare")
     _, app_network, edge_network, pg_host = prepare_app(paths, manifest, secrets, podman, app)
     safety = _safety_snapshot(paths, manifest, podman, app, f"pre-rollback-{target_id}")
     current_schema = (_image_for(app, current)["descriptor"].get("database") or {}).get("schema_revision")
@@ -587,7 +610,9 @@ def rollback_iteration(
     try:
         stop_active(manifest, podman, app)
         if restore_path:
+            phase("database")
             restore_test_database(manifest, app, podman, restore_path)
+        phase("activate")
         _activate(
             paths,
             manifest,
@@ -601,6 +626,7 @@ def rollback_iteration(
             mode=mode,
             lan_address=lan,
         )
+        phase("record")
         app["previous_iteration"] = current
         app["current_iteration"] = target_id
         app["pending"] = None
@@ -609,6 +635,7 @@ def rollback_iteration(
         _prune_snapshots(paths, slug)
         return target
     except Exception as exc:  # noqa: BLE001
+        phase("rollback")
         save_manifest(paths, manifest)
         try:
             _rollback_failed(paths, manifest, secrets, podman, app)

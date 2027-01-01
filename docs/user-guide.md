@@ -80,22 +80,47 @@ configuration live outside the checkout.
 
 What `up` does:
 
-1. Creates default config, installation ID, and generated secrets if missing.
-2. Validates rootless Podman, the LAN address, and prerequisite images.
-3. Pulls the pinned Python, PostgreSQL, and nginx images.
+1. Creates or loads config, installation ID, state, and generated secrets.
+2. Validates rootless Podman and the LAN address.
+3. Pulls the pinned Python, PostgreSQL, and nginx images when missing.
 4. Runs the network capability probe with disposable containers and records
    `direct` or `ingress` in the manifest.
 5. Creates the devbox network, edge network, PostgreSQL volume/container, and
    devbox image/container.
 6. Starts the current testbox/ingress for registered applications that have a
    current iteration.
-7. Prints installation, capability, core state, and app URLs.
+7. Writes the full step/command/error history to the event log.
+
+While it runs, the terminal shows only three plain numbered lines: the last
+completed action (`Done`), the current action (`Now`), and the next action or
+concrete next command (`Next`). On a TTY the block updates in place; when output
+is redirected, each step transition is printed plainly and the final 3-line
+block is shown. On failure the block stays at the failed step with a recovery
+command, followed by the redacted error detail. The full history, including
+every Podman call and timing, is in the event log (see `recens history` below).
 
 `up` is idempotent. If the devbox image tag changes because the checkout
 changed, `up` rebuilds it and recreates the devbox container while keeping the
 devbox home volume. If the Podman server version or LAN address changes, the
 network capability is re-probed and running testboxes are recreated so their
 host bindings match the new address/mode. `--reprobe` forces the probe.
+
+### After a host reboot
+
+State, data volumes, iteration images, config, and logs survive a reboot, but
+containers do not start automatically (the harness installs no daemon or boot
+service). Run the same `up` command again:
+
+```bash
+./recens up
+# If DHCP assigned a new LAN address:
+./recens up --lan-address <new-ip>
+```
+
+`up` resumes existing PostgreSQL/devbox containers and recreates running
+testboxes/ingress from the recorded current iteration and ports. Application
+test data, development data, devbox home, and app registrations are preserved.
+Then use `./recens status` or `./recens doctor`.
 
 If there is more than one LAN address, or auto-detection is ambiguous, pass
 `--lan-address`. The address is stored in config and used for later commands.
@@ -354,17 +379,45 @@ podman ps --filter label=io.recens-dev.kind=devbox
 podman exec -it <devbox-container> bash
 ```
 
-### Authentication and MCPs
+### Provider keys, models, and harness rules
 
-No provider API key is baked into the image. Either:
+No provider API key is baked into the image or stored by the harness. Only three
+providers are supported: OpenRouter, Moonshot, and Google Gemini. Export one or
+more in the **host environment** before `recens work`:
 
-- run opencode authentication inside the devbox
-  (`podman exec -it <devbox-container> opencode auth login`), which persists in
-  the devbox home volume; or
-- start the devbox with `OPENROUTER_API_KEY`, `MOONSHOT_API_KEY`, or
-  `GEMINI_API_KEY` present in the host environment; `up` passes those values to
-  the devbox container when it is created. Recreate the devbox or log in if you
-  change keys later.
+```bash
+export OPENROUTER_API_KEY=...
+export MOONSHOT_API_KEY=...
+export GEMINI_API_KEY=...
+./recens work myapp
+```
+
+- `recens work` checks that at least one key is present and forwards only the
+  present variable names into that opencode session; values stay in the host
+  process environment. They are not written to config, state, logs, devbox
+  config, images, or project files.
+- `up` never reads or copies provider keys. All build, deploy, test, and other
+  Podman commands strip them from child environments; testboxes never receive
+  them. `recens work` running inside the devbox cannot see host keys; run it on
+  the host.
+- If no key is present, `work` exits with the export instruction instead of
+  opening opencode. `doctor` reports which providers are present by name only
+  and never prints values.
+- A key exists only for the duration of that session; rebooting or not exporting
+  it later means it is gone. The harness does not edit shell profiles.
+- Before building, the harness refuses a build context or descriptor containing
+  a present key value or a recognized provider-key pattern. After `work` and
+  during `doctor`, project files are scanned and leaks are reported by path
+  (rotate the key if it was committed or pushed).
+- No fixed default model is configured in the devbox. opencode uses the
+  provider/configured default; pick or change models freely with `/models`.
+
+The baked global harness rules file (`/opt/opencode/harness-rules.md`) is loaded
+into every opencode session in any project. It requires keeping secrets out of
+source/builds/logs/images, using the `recens` CLI and respecting harness state
+and isolation, not committing or pushing unless you explicitly confirm (and
+never pushing for you), and reporting leaks or failed migrations/rollbacks
+instead of bypassing safeguards.
 
 opencode is configured with:
 
@@ -563,6 +616,7 @@ Default locations (XDG overridable, or CLI flags):
   secrets.json       # generated database passwords, mode 0600
   generated/         # generated ingress configs
   snapshots/         # test-db dumps, mode 0600
+  logs/              # event log, mode 0700; events.jsonl mode 0600
   .lock
 ```
 
@@ -586,6 +640,26 @@ The `recens` CLI inside the devbox uses the same state/config through mounted
 paths and the host Podman socket. The devbox container is created by the host
 CLI (`up`), not by itself.
 
+### Event log and history
+
+Every CLI invocation records structured JSON Lines in
+`<state>/logs/events.jsonl` (rotated at 2 MiB, keeping three backups): CLI
+start/finish, progress steps and timings, lifecycle actions, and every Podman
+command with redacted argv, exit status, duration, and bounded failure output.
+Stdin/SQL and environment values are never logged. Known secret values are
+redacted before writing. Logs survive reboot and `remove`; `remove --purge`
+deletes them with the rest of the state.
+
+```bash
+./recens history --limit 50
+./recens history --app myapp
+./recens history --json --limit 20
+```
+
+`history` is the harness action log. `recens logs SLUG` remains the application
+testbox/ingress container log. Logging failures warn once and never change the
+outcome of the command.
+
 ## 13. Security summary
 
 - Rootless Podman only; no root daemon.
@@ -603,6 +677,11 @@ CLI (`up`), not by itself.
 - Secrets: outside Git, restricted permissions, never printed by normal
   commands. Substitute application secrets at deploy time via your app's normal
   mechanism; do not put them in `recens.json`.
+- Provider keys: host environment only, forwarded by name into one `recens work`
+  session; stripped from builds/deploys/tests/testboxes; never persisted.
+  Build/deploy guards refuse detected key material; `work` and `doctor` scan
+  projects and warn by path. The agent itself still runs with the key in process
+  memory, so rotate immediately if a leak is ever written or pushed.
 - See [security.md](security.md) for detail.
 
 ## 14. Verification and development
@@ -626,8 +705,10 @@ python3 tests/integration.py --lan-address <host-lan-ip>
 - verifies test-role/dev-database/cross-app database denial;
 - forces a failing deployment and verifies previous image + snapshot restore;
 - builds extra iterations, previews/prunes, and checks other apps' images stay;
+- verifies the 3-line progress output and event log/history, including redacted
+  sentinel provider keys and leak-scan/build refusal;
 - removes an app, removes core resources while preserving data, verifies an
-  unrelated container survives, then purges.
+  unrelated container survives, then purges (including event logs).
 
 The integration test expects a real rootless Podman server and does not use
 mocks. External LAN access from a separate phone/device must be checked
@@ -652,7 +733,9 @@ substitute for firewall verification.
 | `secrets ... missing` | Restore `secrets.json` from backup; do not regenerate passwords for an existing PostgreSQL volume. |
 | `PostgreSQL data volume is major ...` | The pinned PG major changed against an existing volume. Back up, create a new volume, and restore explicitly. |
 | `remove` inside devbox errors | Run `remove` / `remove --purge` on the host, not inside the devbox. |
-| `opencode` asks for auth | Log in inside the devbox (`opencode auth login`) or start it with a provider key in the host environment; see the devbox section. |
+| `opencode` asks for auth / `work` says no provider key | Export `OPENROUTER_API_KEY`, `MOONSHOT_API_KEY`, or `GEMINI_API_KEY` in the host environment and run `./recens work <slug>` from the host; see the devbox section. |
+| `secret scan detected provider key material` | Remove the file/content, do not commit it, and rotate the key if it was committed or pushed. `./recens history` shows the command; `./recens doctor` scans registered project trees. |
+| Need to see what `recens` did or why it failed | Run `./recens history --limit 50` (or `--json`); logs are under `<state>/logs/`. |
 | `work` cannot find app | Run `./recens app add` and `./recens up` first; app must be registered and devbox running. |
 | Missing image after cleanup | Base/pinned images are shared; if you purge harness images, a later `up`/`build` re-pulls/rebuilds pinned images as needed. |
 

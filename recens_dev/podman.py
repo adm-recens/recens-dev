@@ -6,6 +6,7 @@ import shutil
 import subprocess
 from typing import Any, Dict, List, Optional, Sequence
 
+from . import providers
 from .util import RecensError, run
 
 
@@ -38,6 +39,8 @@ class Podman:
         capture: bool = True,
         input_data: Optional[bytes] = None,
         timeout: Optional[float] = None,
+        env: Optional[Dict[str, str]] = None,
+        allow_provider_env: bool = False,
     ) -> subprocess.CompletedProcess:
         return run(
             self._argv(args),
@@ -45,6 +48,8 @@ class Podman:
             capture=capture,
             input_data=input_data,
             timeout=timeout,
+            env=env,
+            allow_provider_env=allow_provider_env,
         )
 
     def info(self) -> Dict[str, Any]:
@@ -255,7 +260,7 @@ class Podman:
             args.append("-f")
         args.append(container)
         try:
-            proc = subprocess.run(args)
+            proc = run(args, capture=False, check=False, env=providers.sanitized_env())
             return proc.returncode
         except KeyboardInterrupt:
             return 130

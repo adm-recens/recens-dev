@@ -27,12 +27,18 @@ as trusted development code.
 - It does **not** mount the host home directory.
 - It runs with the host UID/GID using `keep-id` and `--security-opt
   label=disable`; the socket is mounted without relabelling it.
-- Secrets are not baked into the image or repository. Provider keys may be
-  passed as runtime environment variables from the host at container creation,
-  or entered in the persistent opencode auth volume.
+- Secrets are not baked into the image or repository. Provider keys are read
+  from the host environment only by `recens work` and forwarded by variable name
+  into that opencode exec session. The devbox container is created without
+  provider keys and is recreated if an old container config embeds them.
+- The devbox's opencode loads a baked global harness-rules instruction file in
+  every project: keep secrets out of source/builds/logs/images, use the `recens`
+  CLI, preserve isolation, do not commit/push without explicit user
+  confirmation, and report leaks/failed migrations instead of bypassing
+  safeguards.
 - The state directory is mounted so the CLI can record iterations and deploy
   testboxes. It contains generated database passwords; the devbox is trusted
-  with them.
+  with them. Event logs under `logs/` contain no secrets.
 
 A strict host-driven mode without the socket is not implemented.
 
@@ -127,15 +133,57 @@ trust decision, not a host-wide SELinux change.
 - Secrets are generated once. If the manifest exists but secrets are missing,
   commands refuse rather than silently regenerating credentials.
 - Descriptors and project files must not contain secrets. `recens.json` is for
-  non-secret runtime configuration.
+  non-secret runtime configuration; validation rejects provider keys/patterns in
+  descriptors.
 - Application test DB URLs are passed to the testbox as environment variables,
   visible to the host user and the container. Do not reuse this mechanism for
   production secrets.
 - Back up `secrets.json` with the state if you need to restore an installation;
   do not commit it.
-- Provider API keys for opencode are not baked into images. Passing them through
-  the host environment at devbox creation puts them in the container's runtime
-  environment; the auth volume is the persistent alternative.
+
+### Provider keys and leak controls
+
+Only `OPENROUTER_API_KEY`, `MOONSHOT_API_KEY`, and `GEMINI_API_KEY` are
+supported, and they are host-environment only:
+
+- `recens up` and devbox creation never read or copy them. `recens work` requires
+  at least one key and forwards present variable **names** (`podman exec --env
+  NAME`); values stay in the client environment, never argv, shell history,
+  container config/inspect, state, or logs. Variables exist only for that
+  session and are not persisted or added to shell profiles.
+- All non-`work` subprocesses (Podman build/deploy/test/db/logs, git, app runs)
+  execute with those variables stripped from their environment. Testboxes,
+  ingress, PostgreSQL, MIGRATE/seed one-offs, built images, and app builds never
+  receive provider keys.
+- Logging/errors redact exact key values and URL credentials; auth/session
+  output is never captured into the event log. Event logs store provider names
+  only.
+- Before a build, the build context, Dockerfile, and descriptor are scanned for
+  present key values and recognized provider-key patterns; a hit refuses the
+  build and reports paths only. Built image config/history is re-checked and a
+  hit removes the image. Deploy/rollback refuse descriptors containing key
+  material.
+- After `recens work`, the project tree is scanned and leaks are warned by path;
+  `recens doctor` performs the same scan for registered apps. The harness does
+  not edit project directories or Git hooks, so it cannot undo an arbitrary
+  commit. If a key reaches a commit or push, rotate it immediately.
+- **Residual risk:** opencode must hold the key in its process environment to
+  call the provider, and agent-spawned children inherit process environment.
+  The controls prevent harness-generated leaks and block keys entering builds/
+  images/testboxes/logs, but a malicious or mistaken agent can still write the
+  key into a source file; the build guard and project scans detect this.
+- The harness never commits or pushes. The devbox rules require explicit user
+  confirmation before any commit, a meaningful message describing what was
+  improved/updated/fixed, and leave pushing to the user.
+
+### Harness event log
+
+`<state>/logs/events.jsonl` records all CLI actions, steps, lifecycle decisions,
+and subprocess calls (redacted argv, exit code, duration, bounded failure
+detail). Directory mode `0700`, files `0600`, rotation 2 MiB × 3 backups, file
+lock for concurrent invocations. Environment values, stdin/SQL bytes, and
+secrets are never logged. `remove` preserves logs; `remove --purge` deletes
+them with state. Logging failures warn once and never alter lifecycle results.
 
 ## Ownership, cleanup, and data safety
 

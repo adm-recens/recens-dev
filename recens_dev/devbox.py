@@ -2,18 +2,17 @@ from __future__ import annotations
 
 import hashlib
 import os
-import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from . import images
+from . import eventlog, images, leakguard, providers
 from .config import Paths
 from .database import dev_db_url, ensure_app_databases, pg_ip
 from .network import ensure_core_networks, ensure_volume
 from .podman import Podman
 from .state import labels, resource_name, set_resource, short_install
-from .util import RecensError, ensure_dir
+from .util import RecensError, ensure_dir, run
 
 
 def repo_root() -> Path:
@@ -103,6 +102,12 @@ def ensure_devbox_image(
     return image_id
 
 
+def _container_has_provider_keys(podman: Podman, ref: str) -> bool:
+    item = podman.inspect("container", ref) or {}
+    env = ((item.get("Config") or {}).get("Env") or [])
+    return bool(providers.provider_env_names_in_values([str(value) for value in env]))
+
+
 def ensure_devbox(
     paths: Paths,
     manifest: Dict[str, Any],
@@ -123,9 +128,11 @@ def ensure_devbox(
         item = podman.inspect("container", recorded["id"]) or {}
         running = podman.container_running(recorded["id"])
         same_image = str(item.get("Image") or "") == str(image_id)
-        if running and same_image:
+        if _container_has_provider_keys(podman, recorded["id"]):
+            podman.rm_container(recorded["id"])
+        elif running and same_image:
             return str(recorded["id"])
-        if not same_image:
+        elif not same_image:
             podman.rm_container(recorded["id"])
         elif not running:
             podman.start_container(recorded["id"])
@@ -183,10 +190,6 @@ def ensure_devbox(
         "--env",
         "CONTAINER_HOST=unix:///run/podman/podman.sock",
     ]
-    for key in ("OPENROUTER_API_KEY", "MOONSHOT_API_KEY", "GEMINI_API_KEY"):
-        value = os.environ.get(key)
-        if value:
-            args.extend(["--env", f"{key}={value}"])
     for key, value in labels(manifest, "devbox").items():
         args.extend(["--label", f"{key}={value}"])
     args.append(image_id)
@@ -212,24 +215,72 @@ def work(
         raise RecensError("devbox is not running; run 'recens up'")
     if not podman.container_running(container):
         raise RecensError("devbox is stopped; run 'recens up'")
+    present = providers.present_env()
+    if not present:
+        if paths.in_devbox:
+            raise RecensError(
+                "no provider API key in this environment; provider keys are forwarded from the host, "
+                f"so run 'recens work {slug}' on the host"
+            )
+        raise RecensError(
+            "no provider API key in the host environment; export OPENROUTER_API_KEY, "
+            "MOONSHOT_API_KEY, or GEMINI_API_KEY and rerun 'recens work " + slug + "'"
+        )
     ensure_app_databases(paths, manifest, secrets, app, podman)
     dev_net = resource_name(manifest, "devbox-net")
     host = pg_ip(podman, manifest, dev_net)
     url = dev_db_url(app, secrets, host)
     project = paths.client_projects_root / app["path"] if paths.in_devbox else paths.projects_root / app["path"]
-    if paths.in_devbox:
-        env = dict(os.environ)
-        env["DATABASE_URL"] = url
-        return subprocess.run(["opencode"], cwd=str(project), env=env).returncode
-    args = [
-        "exec",
-        "-it",
-        "--env",
-        f"DATABASE_URL={url}",
-        "--workdir",
-        f"/projects/{app['path']}" if app["path"] else "/projects",
-        container,
-        "opencode",
-    ]
-    proc = podman.run(args, capture=False)
-    return proc.returncode
+    child_env = providers.sanitized_env()
+    child_env["DATABASE_URL"] = url
+    child_env.update(present)
+    eventlog.emit(
+        "action",
+        message=f"work session started for {slug}",
+        data={"providers": providers.present_slugs(), "project": app["path"]},
+    )
+    rc = 0
+    try:
+        if paths.in_devbox:
+            proc = run(
+                ["opencode"],
+                capture=False,
+                check=False,
+                env=child_env,
+                allow_provider_env=True,
+                cwd=str(project),
+            )
+            rc = proc.returncode
+        else:
+            args = ["exec", "-it", "--env", "DATABASE_URL"]
+            for name in present:
+                args.extend(["--env", name])
+            args.extend(
+                [
+                    "--workdir",
+                    f"/projects/{app['path']}" if app["path"] else "/projects",
+                    container,
+                    "opencode",
+                ]
+            )
+            proc = podman.run(
+                args,
+                capture=False,
+                check=False,
+                env=child_env,
+                allow_provider_env=True,
+            )
+            rc = proc.returncode
+    finally:
+        leaks = leakguard.scan_tree(project, list(present.values()))
+        if leaks:
+            message = leakguard.format_leak_warning(f"project '{slug}'", leaks)
+            print(f"recens: warning: {message}", file=sys.stderr)
+            eventlog.emit(
+                "leak.detected",
+                level="error",
+                message=message,
+                status="warning",
+                data={"scope": slug, "paths": leaks[:50]},
+            )
+    return rc

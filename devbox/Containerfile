@@ -37,6 +37,8 @@ COPY devbox/assets/plugins /opt/opencode/plugins
 COPY devbox/assets/skills /opt/opencode/skills
 COPY devbox/assets/superpowers /opt/opencode/node_modules/superpowers
 COPY devbox/opencode.json /opt/opencode/opencode.json
+COPY devbox/assets/harness-rules.md /opt/opencode/harness-rules.md
+COPY devbox/recens-config-migrate.py /opt/opencode/recens-config-migrate.py
 COPY devbox/recens-devbox-entrypoint /usr/local/bin/recens-devbox-entrypoint
 RUN chmod 0755 /usr/local/bin/recens-devbox-entrypoint
 

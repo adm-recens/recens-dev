@@ -1,6 +1,8 @@
 {
   "$schema": "https://opencode.ai/config.json",
-  "model": "openrouter/deepseek/deepseek-v4-pro",
+  "instructions": [
+    "/opt/opencode/harness-rules.md"
+  ],
   "plugins": [
     "/opt/opencode/plugins/caveman.js",
     "/opt/opencode/plugins/graphify.js",

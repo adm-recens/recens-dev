@@ -5,6 +5,7 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from . import leakguard
 from .config import Paths
 from .database import db_names, drop_app_databases
 from .network import pick_port
@@ -83,6 +84,11 @@ def validate_descriptor(data: Dict[str, Any], project_dir: Path) -> Dict[str, An
     env = runtime.get("env") or {}
     if not isinstance(env, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in env.items()):
         raise RecensError("runtime env must be a string-to-string object")
+    leaks = leakguard.descriptor_secret_paths(data, leakguard.present_values())
+    if leaks:
+        raise RecensError(
+            "descriptor contains secret material; remove it from recens.json: " + ", ".join(leaks)
+        )
 
     lan = data.get("lan") or {}
     if not isinstance(lan, dict):

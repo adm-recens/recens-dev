@@ -44,6 +44,15 @@ Ensures the core installation is ready:
 - recreates running apps when the capability/mode/LAN changes;
 - inside the devbox, skips creating the devbox itself.
 
+While running, stderr shows a plain numbered 3-line block (`Done`, `Now`, `Next`),
+updated in place on a TTY; on non-TTY output each step transition is printed and
+the final 3-line block is kept. Failures leave the failed step plus a recovery
+command, then redacted error detail. Full details (steps, decisions, Podman
+commands without secret values, timings, bounded failure output) go to the event
+log. `up` is the supported way to resume an existing installation after a host
+reboot: containers stay stopped after reboot, while state/config/images/volumes
+persist.
+
 Requires a non-loopback IPv4 LAN address. If auto-detection is ambiguous, pass
 `--lan-address`; the value is saved to config.
 
@@ -66,11 +75,25 @@ the container. It does not make HTTP health requests and does not modify state.
 recens doctor [common options]
 ```
 
-Read-only checks: config, LAN address, Podman binary/rootless/server version,
-secrets and state permissions, capability, required images, devbox image and
-container mounts, PostgreSQL container, core networks, per-app project path and
-descriptor, current image, testbox containers/mounts, pending recovery, and a
-firewall rule hint. Exit status is non-zero if any check fails.
+Read-only checks: config, LAN address, present provider-key names (values are
+never shown), Podman binary/rootless/server version, secrets/state/event-log
+permissions, capability, required images, devbox image/container mounts and
+provider-key absence, PostgreSQL container, core networks, per-app project path,
+descriptor validity, project secret-pattern scan, current image, testbox
+containers/mounts, pending recovery, and a firewall rule hint. Being read-only
+means it makes no config/resource changes; when state exists it appends its own
+invocation to the event log. Exit status is non-zero if any check fails.
+
+### `history`
+
+```text
+recens history [--limit N] [--app SLUG] [--json]
+```
+
+Shows recent harness event-log records (default 50, oldest-to-newest among the
+selected tail), filtered to events carrying the application slug when `--app`
+is given. `--json` emits raw JSONL records. Reads the current log and rotated
+backups. This is distinct from `recens logs SLUG` (container logs).
 
 ### `app`
 
@@ -103,6 +126,13 @@ runtime context/dockerfile, tags `recens-<slug>:<iteration>`, labels the image
 with installation/app/iteration, and records the iteration. Uses Podman build
 cache. Does not change the current iteration.
 
+Shows the 3-line progress block and logs phases/commands. Before building it
+scans the build context, Dockerfile, and descriptor for present provider-key
+values or recognized key patterns and refuses on a hit (reporting paths only).
+After building it verifies the image config/history contains no present key and
+removes/refuses the image on a hit. Provider keys are stripped from the build
+and Podman child environment.
+
 ### `deploy` and `test`
 
 ```text
@@ -126,6 +156,9 @@ recens test SLUG [--iteration ID] [--no-smoke]
   restart.
 - Interrupted operations are recorded as `pending`; `up`, `deploy`, and
   `rollback` recover them.
+- Progress uses the 3-line block and full steps/commands are logged. Before
+  starting a testbox the descriptor is checked for secret material; provider
+  keys are never included in testbox/ingress environments.
 
 ### `rollback`
 
@@ -194,8 +227,9 @@ Must run on the host (refused inside the devbox).
   and secrets. `up` recreates containers against existing data.
 - `--purge --yes`: additionally removes recorded volumes (PostgreSQL data,
   devbox home, app uploads), harness-owned images (iteration images and devbox
-  image), snapshot/generated files, the manifest, and secrets. Leaves config and
-  pinned base images. Never touches unrelated resources.
+  image), snapshot/generated files, event logs, the manifest, and secrets.
+  Leaves config and pinned base images. Never touches unrelated resources.
+- Without `--purge`, logs and other state are preserved.
 
 ### `work`
 
@@ -203,14 +237,23 @@ Must run on the host (refused inside the devbox).
 recens work SLUG
 ```
 
-From the host: executes opencode inside the devbox with `DATABASE_URL` set to
-the app's development database and workdir `/projects/<app path>`. From inside
-the devbox: sets the same environment and runs opencode in the project
-directory. Requires the devbox to be running.
+From the host: requires at least one of `OPENROUTER_API_KEY`,
+`MOONSHOT_API_KEY`, or `GEMINI_API_KEY` in the host environment; executes
+opencode inside the devbox with `DATABASE_URL` set to the app's development
+database and workdir `/projects/<app path>`. Only the present provider variable
+names are forwarded through `podman exec --env NAME`; values stay in the client
+process environment and are never written to config/state/logs/argv/images.
+Provider keys exist only for that session. After the session, the project tree
+is scanned and any leak is warned by path (no key value printed).
+
+From inside the devbox, host provider keys are not visible; run `work` on the
+host. If keys were explicitly placed in the devbox environment, `work` uses that
+environment as before. Requires the running devbox. The devbox's opencode loads
+the global harness rules file in every project.
 
 ### `version`
 
-Prints `recens-dev <version>`.
+Prints `recens-dev <version>` (currently `0.1.1`).
 
 ## Project descriptor: `recens.json`
 
@@ -384,6 +427,7 @@ root and the host projects root is available as `RECENS_PROJECTS_ROOT`.
 | Devbox home | state volume `recens-<inst8>-devbox-home` |
 | Snapshots | `<state>/snapshots/` |
 | Generated configs | `<state>/generated/` |
+| Event logs | `<state>/logs/events.jsonl` (+ `.1`-`.3` backups, directory `0700`, files `0600`) |
 
 Names use the first eight hex characters of the installation UUID:
 `recens-<inst8>-devbox`, `recens-<inst8>-postgres`,
@@ -413,7 +457,7 @@ Ownership labels:
 | `RECENS_HOST_SOCKET` | Host-rootless socket path to mount (internal/nested-host use). |
 | `RECENS_PODMAN` | Explicit Podman/podman-remote client binary. |
 | `CONTAINER_HOST` | Standard Podman remote socket URI. |
-| `OPENROUTER_API_KEY`, `MOONSHOT_API_KEY`, `GEMINI_API_KEY` | Read at devbox creation and passed into the devbox container if present. |
+| `OPENROUTER_API_KEY`, `MOONSHOT_API_KEY`, `GEMINI_API_KEY` | Host-only provider keys. Read by `recens work` and forwarded by variable name into that opencode exec session; never stored, logged, or passed to images/builds/testboxes. Names only are shown by `doctor`. |
 
 ## Pinned images and versions
 
@@ -441,12 +485,19 @@ an explicit dump/restore procedure and a new volume.
 
 ## Devbox contents and mounts
 
-Image config: `/opt/opencode/opencode.json`, skills under
-`/opt/opencode/skills`, plugins under `/opt/opencode/plugins`, npm packages
-under `/opt/opencode/node_modules`, CLI under `/opt/recens`, static
-`podman-remote` in `/usr/bin`, Chromium at `/usr/bin/chromium`.
+Image config: `/opt/opencode/opencode.json` (no fixed model; loads global
+instructions `/opt/opencode/harness-rules.md`), harness rules at
+`/opt/opencode/harness-rules.md`, config migration helper at
+`/opt/opencode/recens-config-migrate.py`, skills under `/opt/opencode/skills`,
+plugins under `/opt/opencode/plugins`, npm packages under
+`/opt/opencode/node_modules`, CLI under `/opt/recens`, static `podman-remote` in
+`/usr/bin`, Chromium at `/usr/bin/chromium`.
 `/home/devbox/.config/opencode/opencode.json` is seeded from the image and
-persisted in the devbox home volume.
+persisted in the devbox home volume. On container start, migration additively
+adds the harness-rules instruction if absent, removes only the old shipped
+default model (`openrouter/deepseek/deepseek-v4-pro`) if still unchanged, and
+preserves user-edited models/skills/instructions. The devbox container is
+recreated if its old config still embeds provider env keys.
 
 Mounts created by `up`:
 
@@ -460,6 +511,19 @@ Mounts created by `up`:
 
 The devbox container uses `--userns=keep-id`, host UID/GID, and
 `--security-opt label=disable`; it does not mount the host home directory.
+
+## Event log
+
+Location: `<state>/logs/events.jsonl`; directory mode `0700`, files `0600`.
+JSON Lines records include `schema`, UTC `ts`, `run_id`, `seq`, `event`, `level`,
+`command`, optional `app`/`iteration`, `status`, `duration_ms`, redacted
+`message`, and `data` (e.g. redacted argv/exit code for commands). Events cover
+CLI start/finish, step start/detail/end/fail, lifecycle actions, errors, and
+every Podman/subprocess call. Input/SQL bytes and environment values are never
+recorded; registered DB passwords and the three provider-key values are
+redacted, as are URL credentials and secret-looking env assignments. Rotation
+at 2 MiB keeps three backups (`.1` newest ... `.3`), under a file lock. Logging
+is best-effort and warns once on failure without changing the command result.
 
 ## Testbox and ingress details
 
@@ -492,5 +556,9 @@ python3 tests/integration.py [--root DIR] [--lan-address IPv4] [--keep]
 required before it cleans a root), uses real rootless Podman, and removes its
 resources at the end. `--root` must be host-visible when the test is run from a
 container with a host Podman socket. `--keep` leaves the test root for
-inspection. `tests/unit.py` covers descriptor validation, image-major parsing,
-masking, nginx config generation, and labels.
+inspection. `tests/unit.py` covers descriptor validation, image-major parsing, masking,
+nginx config generation, labels, progress rendering, event-log rotation and
+redaction, provider env sanitization, leak scans, rules file and config
+migration. The integration test also checks sentinel provider keys never appear
+in logs/state/containers/images/builds and that a leaked build context is
+refused.

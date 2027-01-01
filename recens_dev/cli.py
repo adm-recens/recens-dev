@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import sys
@@ -8,7 +9,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from . import __version__, images
+from . import __version__, eventlog, images, progress, providers, redaction
 from .apps import add_app, remove_app
 from .build import build_iteration, latest_iteration, prune_images
 from .config import config_paths, ensure_config, load_config, save_config
@@ -27,7 +28,7 @@ from .deploy import (
     rollback_iteration,
     stop_active,
 )
-from .devbox import ensure_devbox, ensure_devbox_image, work
+from .devbox import devbox_image_tag, ensure_devbox, ensure_devbox_image, work
 from .doctor import run_doctor
 from .ingress import probe_capability
 from .network import (
@@ -71,6 +72,52 @@ def _load(paths):
     manifest = load_manifest(paths)
     secrets = load_secrets(paths)
     return manifest, secrets
+
+
+def _command_name(args: argparse.Namespace) -> str:
+    command = getattr(args, "command", "recens")
+    if command in ("app", "db"):
+        sub = getattr(args, f"{command}_command", None)
+        if sub:
+            return f"{command} {sub}"
+    return str(command)
+
+
+def _recovery_hint(args: argparse.Namespace) -> str:
+    command = getattr(args, "command", "")
+    slug = getattr(args, "slug", None)
+    if command == "up":
+        return "./recens up"
+    if command in ("build", "deploy", "test", "rollback", "work", "logs") and slug:
+        return f"./recens {command} {slug}"
+    if command == "db" and getattr(args, "db_command", None) == "snapshot":
+        return "./recens db snapshot <slug>"
+    if command == "db" and slug:
+        return f"./recens db {getattr(args, 'db_command', '<command>')} {slug} --yes"
+    if command == "app":
+        return "Fix the error above and rerun './recens app ...'"
+    return "Fix the error above and rerun the command"
+
+
+def _advance(p: progress.Progress, index: int, text: str) -> None:
+    if p.finished:
+        return
+    if p.index != index:
+        p.begin(index, text)
+    else:
+        p.detail(text)
+
+
+def _short_image(ref: str) -> str:
+    return ref.rsplit("/", 1)[-1].split("@", 1)[0]
+
+
+def _mode_label(mode: Optional[str]) -> str:
+    if mode == "direct":
+        return "direct port publication"
+    if mode == "ingress":
+        return "nginx ingress fallback"
+    return str(mode or "unknown")
 
 
 def _status_text(paths, manifest: Dict[str, Any], podman: Optional[Podman] = None) -> str:
@@ -117,10 +164,30 @@ def _status_text(paths, manifest: Dict[str, Any], podman: Optional[Podman] = Non
 def cmd_up(args: argparse.Namespace) -> int:
     paths = _paths(args)
     with locked(paths):
+        p = progress.Progress(
+            [
+                "Loading configuration and harness state",
+                "Checking rootless Podman",
+                "Checking pinned images",
+                "Checking network capability",
+                "Starting PostgreSQL",
+                "Preparing devbox",
+                "Reconciling registered applications",
+            ],
+            past="recens up started",
+        )
+        had_state = paths.manifest_file.exists()
+        p.begin(0, "Loading configuration and harness state")
         config = ensure_config(paths)
         paths.ensure_state_dirs()
         manifest = init_state(paths)
         secrets = load_secrets(paths)
+        if had_state:
+            p.detail("Resuming existing installation (configuration, state, and secrets ready)")
+        else:
+            p.detail("Configuration, installation state, and secrets created")
+
+        p.begin(1, "Checking rootless Podman")
         podman = Podman()
         if not podman.rootless():
             raise RecensError("Podman is not rootless; refusing to run the harness")
@@ -129,8 +196,20 @@ def cmd_up(args: argparse.Namespace) -> int:
         if config.get("lan_address") != lan:
             config["lan_address"] = lan
             save_config(paths, config)
-        for ref in images.REQUIRED_IMAGES:
-            podman.ensure_image(ref)
+        p.detail(f"Rootless Podman is ready; LAN address is {lan}")
+
+        p.begin(2, "Checking pinned images")
+        missing = [ref for ref in images.REQUIRED_IMAGES if not podman.image_id(ref)]
+        if not missing:
+            p.detail("Pinned Python, PostgreSQL, and nginx images are present")
+        else:
+            for index, ref in enumerate(missing, start=1):
+                p.detail(
+                    f"Pulling {_short_image(ref)} ({index}/{len(missing)}); "
+                    "first run can take a few minutes"
+                )
+                podman.ensure_image(ref)
+            p.detail("Pinned images are ready")
         server = podman.server_version()
         cap = manifest.setdefault("capability", {})
         previous_mode = cap.get("mode")
@@ -141,7 +220,13 @@ def cmd_up(args: argparse.Namespace) -> int:
             or cap.get("lan_address") != lan
             or cap.get("podman_server") != server
         )
+
+        p.begin(3, "Checking network capability")
         if need_probe:
+            p.detail(
+                "Testing LAN access with a disposable container "
+                "(direct publication if possible, otherwise nginx ingress)"
+            )
             mode, detail = probe_capability(paths, manifest, podman, lan)
             cap.update(
                 {
@@ -153,15 +238,37 @@ def cmd_up(args: argparse.Namespace) -> int:
                 }
             )
             save_manifest(paths, manifest)
-            print(f"network capability: {mode} ({detail})")
+            p.detail(f"Network capability recorded: {_mode_label(mode)}")
         else:
-            print(f"network capability: {cap.get('mode')}")
+            p.detail(f"Using recorded network capability: {_mode_label(cap.get('mode'))}")
+
+        p.begin(4, "Starting PostgreSQL")
         devbox_net, _edge = ensure_core_networks(podman, manifest)
         from .database import ensure_postgres
 
         ensure_postgres(paths, manifest, secrets, podman, devbox_net)
+        p.detail("PostgreSQL is ready")
+
+        p.begin(5, "Preparing devbox")
         if not paths.in_devbox:
+            if not podman.image_id(devbox_image_tag(manifest)):
+                p.detail(
+                    "Building devbox image (first run installs packages; "
+                    "this can take several minutes)"
+                )
+            else:
+                p.detail("Starting devbox container")
             ensure_devbox(paths, manifest, podman)
+            p.detail("Devbox is ready")
+        else:
+            p.detail("Running inside the devbox; devbox container is managed by the host")
+
+        p.begin(6, "Reconciling registered applications")
+        app_count = len(manifest.get("apps", {}))
+        if app_count == 0:
+            p.detail("No applications are registered yet")
+        else:
+            p.detail(f"Ensuring {app_count} registered application(s) are up to date")
         reconcile_apps(
             paths,
             manifest,
@@ -174,9 +281,30 @@ def cmd_up(args: argparse.Namespace) -> int:
             ),
         )
         save_manifest(paths, manifest)
-        print(_status_text(paths, manifest, podman))
+        apps = manifest.get("apps", {})
+        deployed = sum(1 for app in apps.values() if app.get("current_iteration"))
+        mode = cap.get("mode")
+        done = f"Harness ready on {lan} ({_mode_label(mode)})"
+        now = (
+            f"PostgreSQL and devbox are running; "
+            f"{app_count} app(s) registered, {deployed} deployed"
+        )
+        if app_count == 0:
+            next_option = "./recens app add <path>"
+        else:
+            first = next(iter(apps))
+            if providers.present_env():
+                next_option = f"./recens work {first}"
+            else:
+                next_option = f"Set a provider key, then ./recens work {first}"
+        p.complete(done, now, next_option)
+        eventlog.emit(
+            "action",
+            message=done,
+            status="ok",
+            data={"mode": mode, "apps": app_count, "deployed": deployed, "resumed": had_state},
+        )
     return 0
-
 
 def cmd_status(args: argparse.Namespace) -> int:
     paths = _paths(args)
@@ -187,6 +315,21 @@ def cmd_status(args: argparse.Namespace) -> int:
     except RecensError:
         pass
     print(_status_text(paths, manifest, podman))
+    return 0
+
+
+def cmd_history(args: argparse.Namespace) -> int:
+    paths = _paths(args)
+    records = eventlog.read_events(paths, limit=args.limit, app=args.app)
+    if args.json:
+        for record in records:
+            print(json.dumps(record, sort_keys=True))
+        return 0
+    if not records:
+        print("no harness events recorded")
+        return 0
+    for record in records:
+        print(eventlog.format_event(record))
     return 0
 
 
@@ -203,7 +346,12 @@ def cmd_app_add(args: argparse.Namespace) -> int:
         manifest, secrets = _load(paths)
         podman = Podman()
         app = add_app(paths, manifest, secrets, podman, args.path)
-        print(f"registered {app['slug']} at {app['path']} (host port {app['port']})")
+        log = eventlog.current()
+        if log:
+            log.set_app(app["slug"])
+        message = f"registered {app['slug']} at {app['path']} (host port {app['port']})"
+        print(message)
+        eventlog.emit("action", message=message)
     return 0
 
 
@@ -216,7 +364,9 @@ def cmd_app_remove(args: argparse.Namespace) -> int:
             raise RecensError("app purge removes test/development databases; pass --yes to confirm")
         podman = Podman()
         remove_app(paths, manifest, secrets, podman, app["slug"], purge=args.purge)
-        print(f"removed {app['slug']}" + (" (purged databases/data)" if args.purge else " (data preserved)"))
+        message = f"removed {app['slug']}" + (" (purged databases/data)" if args.purge else " (data preserved)")
+        print(message)
+        eventlog.emit("action", message=message)
     return 0
 
 
@@ -236,16 +386,68 @@ def cmd_build(args: argparse.Namespace) -> int:
     with locked(paths):
         manifest, _secrets = _load(paths)
         podman = Podman()
-        record = build_iteration(paths, manifest, podman, args.slug)
-        print(f"built {args.slug} iteration {record['id']} image={record['image_id']}")
+        p = progress.Progress(
+            [
+                "Validating project and iteration",
+                "Building immutable image (may take several minutes)",
+                "Recording iteration",
+            ],
+            past="recens build started",
+        )
+        p.begin(0)
+
+        def phase(name: str) -> None:
+            if name == "building":
+                _advance(p, 1, "Building immutable image (may take several minutes)")
+            elif name == "recording":
+                _advance(p, 2, "Recording iteration")
+
+        record = build_iteration(paths, manifest, podman, args.slug, on_phase=phase)
+        p.complete(
+            f"Built {args.slug} iteration {record['id']}",
+            f"Image {record['image_id'][:19] if record['image_id'].startswith('sha256:') else record['image_id']} is retained",
+            f"./recens deploy {args.slug}",
+        )
+        eventlog.emit(
+            "action",
+            message=f"built {args.slug} iteration {record['id']}",
+            status="ok",
+            iteration=record["id"],
+            data={"image_id": record["image_id"]},
+        )
     return 0
 
 
 def cmd_deploy(args: argparse.Namespace, fresh_db: bool = False) -> int:
     paths = _paths(args)
+    label = "test" if fresh_db else "deploy"
     with locked(paths):
         manifest, secrets = _load(paths)
         podman = Podman()
+        p = progress.Progress(
+            [
+                "Preparing app and database",
+                "Applying database changes",
+                "Starting testbox and running checks",
+                "Recording deployment",
+            ],
+            past=f"recens {label} started",
+        )
+        p.begin(0)
+
+        def phase(name: str) -> None:
+            mapping = {
+                "prepare": (0, "Preparing app and database"),
+                "database": (0, "Resetting test database"),
+                "migrate": (1, "Applying database migrations"),
+                "seed": (1, "Seeding test database"),
+                "activate": (2, "Starting testbox and running health/smoke checks"),
+                "record": (3, "Recording deployment"),
+                "rollback": (3, "Rolling back failed deployment"),
+            }
+            if name in mapping:
+                _advance(p, mapping[name][0], mapping[name][1])
+
         record = deploy_iteration(
             paths,
             manifest,
@@ -255,8 +457,21 @@ def cmd_deploy(args: argparse.Namespace, fresh_db: bool = False) -> int:
             iteration=getattr(args, "iteration", None),
             fresh_db=fresh_db or bool(getattr(args, "fresh_db", False)),
             run_smoke=not bool(getattr(args, "no_smoke", False)),
+            on_phase=phase,
         )
-        print(f"deployed {args.slug} iteration {record['id']}")
+        port = (manifest.get("apps", {}).get(args.slug) or {}).get("port")
+        p.complete(
+            f"{'Tested' if fresh_db else 'Deployed'} {args.slug} iteration {record['id']}",
+            f"Testbox is active on port {port}" if port else "Testbox is active",
+            "./recens status",
+        )
+        eventlog.emit(
+            "action",
+            message=f"{label}ed {args.slug} iteration {record['id']}",
+            status="ok",
+            iteration=record["id"],
+            data={"port": port, "fresh_db": fresh_db},
+        )
     return 0
 
 
@@ -265,6 +480,28 @@ def cmd_rollback(args: argparse.Namespace) -> int:
     with locked(paths):
         manifest, secrets = _load(paths)
         podman = Podman()
+        p = progress.Progress(
+            [
+                "Preparing rollback",
+                "Restoring test database if needed",
+                "Starting target iteration and running checks",
+                "Recording rollback",
+            ],
+            past="recens rollback started",
+        )
+        p.begin(0)
+
+        def phase(name: str) -> None:
+            mapping = {
+                "prepare": (0, "Preparing rollback"),
+                "database": (1, "Restoring test database"),
+                "activate": (2, "Starting target iteration and running checks"),
+                "record": (3, "Recording rollback"),
+                "rollback": (3, "Recovering previous iteration"),
+            }
+            if name in mapping:
+                _advance(p, mapping[name][0], mapping[name][1])
+
         record = rollback_iteration(
             paths,
             manifest,
@@ -272,8 +509,19 @@ def cmd_rollback(args: argparse.Namespace) -> int:
             podman,
             args.slug,
             iteration=args.iteration,
+            on_phase=phase,
         )
-        print(f"rolled back {args.slug} to iteration {record['id']}")
+        p.complete(
+            f"Rolled back {args.slug} to iteration {record['id']}",
+            "Target testbox is active",
+            "./recens status",
+        )
+        eventlog.emit(
+            "action",
+            message=f"rolled back {args.slug} to iteration {record['id']}",
+            status="ok",
+            iteration=record["id"],
+        )
     return 0
 
 
@@ -286,30 +534,65 @@ def cmd_db(args: argparse.Namespace) -> int:
         if args.db_command == "reset":
             if not args.yes:
                 raise RecensError("db reset destroys test data; pass --yes to confirm")
+            p = progress.Progress(
+                [
+                    "Preparing app and database",
+                    "Resetting and seeding test database",
+                    "Restarting testbox",
+                ],
+                past="recens db reset started",
+            )
+            p.begin(0)
             stop_active(manifest, podman, app)
+            p.begin(1)
             reset_test_db(paths, manifest, secrets, podman, app)
+            p.begin(2)
             reconcile_apps(paths, manifest, secrets, podman)
             save_manifest(paths, manifest)
-            print(f"reset test database for {args.slug}")
+            p.complete(
+                f"Reset test database for {args.slug}",
+                "Testbox restarted",
+                "./recens status",
+            )
+            eventlog.emit("action", message=f"reset test database for {args.slug}", status="ok")
         elif args.db_command == "snapshot":
+            p = progress.Progress(["Preparing app", "Writing test database snapshot"], past="recens db snapshot started")
+            p.begin(0)
             prepare_app(paths, manifest, secrets, podman, app)
             if args.file:
                 target = Path(args.file).expanduser()
             else:
                 target = paths.snapshots_dir / f"{args.slug}-manual-{int(time.time())}.dump"
+            p.begin(1)
             snapshot_test_database(manifest, app, podman, target)
-            print(f"snapshot written: {target}")
+            p.complete(f"Snapshot written: {target}", "Test database snapshot is ready", f"./recens db restore {args.slug} {target} --yes")
+            eventlog.emit("action", message=f"snapshot written: {target}", status="ok")
         elif args.db_command == "restore":
             if not args.yes:
                 raise RecensError("db restore overwrites the test database; pass --yes to confirm")
+            p = progress.Progress(
+                [
+                    "Preparing app",
+                    "Restoring test database",
+                    "Restarting testbox",
+                ],
+                past="recens db restore started",
+            )
+            p.begin(0)
             prepare_app(paths, manifest, secrets, podman, app)
             stop_active(manifest, podman, app)
+            p.begin(1)
             restore_test_database(manifest, app, podman, Path(args.file).expanduser())
+            p.begin(2)
             reconcile_apps(paths, manifest, secrets, podman)
             save_manifest(paths, manifest)
-            print(f"test database restored for {args.slug}")
+            p.complete(
+                f"Test database restored for {args.slug}",
+                "Testbox restarted",
+                "./recens status",
+            )
+            eventlog.emit("action", message=f"test database restored for {args.slug}", status="ok")
     return 0
-
 
 def cmd_logs(args: argparse.Namespace) -> int:
     paths = _paths(args)
@@ -320,6 +603,7 @@ def cmd_logs(args: argparse.Namespace) -> int:
     if not item:
         raise RecensError(f"no {key} container recorded for {args.slug}")
     podman = Podman()
+    eventlog.emit("action", message=f"showing {key} logs for {args.slug}", data={"follow": not args.no_follow})
     return podman.logs(item["id"], follow=not args.no_follow)
 
 
@@ -332,16 +616,19 @@ def cmd_prune(args: argparse.Namespace) -> int:
             candidates = prune_images(paths, manifest, podman, dry_run=True)
             if not candidates:
                 print("nothing to prune")
+                eventlog.emit("action", message="prune preview: nothing to prune")
             else:
                 for item in candidates:
                     print(f"would remove {item['slug']} {item['iteration']} {item['image_id']}")
                 print("pass --yes to prune")
+                eventlog.emit("action", message=f"prune preview: {len(candidates)} candidate(s)", data={"candidates": len(candidates)})
             return 0
         removed = prune_images(paths, manifest, podman)
         for item in removed:
             print(f"pruned {item['slug']} {item['iteration']} {item['image_id']}")
         if not removed:
             print("nothing to prune")
+        eventlog.emit("action", message=f"pruned {len(removed)} image(s)", status="ok", data={"removed": len(removed)})
     return 0
 
 
@@ -408,6 +695,10 @@ def cmd_remove(args: argparse.Namespace) -> int:
                     path.unlink()
                 except OSError:
                     pass
+            eventlog.emit("action", message="removed harness resources and purged data", status="ok")
+            eventlog.disable()
+            if paths.logs_dir.exists():
+                shutil.rmtree(str(paths.logs_dir), ignore_errors=True)
             try:
                 paths.manifest_file.unlink()
             except FileNotFoundError:
@@ -419,7 +710,9 @@ def cmd_remove(args: argparse.Namespace) -> int:
             print("removed harness resources and purged data")
         else:
             save_manifest(paths, manifest)
-            print("removed harness containers/networks; data volumes and images preserved")
+            message = "removed harness containers/networks; data volumes and images preserved"
+            print(message)
+            eventlog.emit("action", message=message, status="ok")
     return 0
 
 
@@ -449,6 +742,13 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("status", help="show applications and current LAN URLs")
     _add_common(p, suppress=True)
     p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser("history", help="show recent harness event log entries")
+    _add_common(p, suppress=True)
+    p.add_argument("--limit", type=int, default=50, help="number of recent entries to show")
+    p.add_argument("--app", help="filter entries for an application slug")
+    p.add_argument("--json", action="store_true", help="emit raw JSON records")
+    p.set_defaults(func=cmd_history)
 
     p = sub.add_parser("doctor", help="read-only checks for prerequisites and state")
     _add_common(p, suppress=True)
@@ -544,11 +844,39 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
     try:
-        return int(args.func(args) or 0)
+        paths = _paths(args)
     except RecensError as exc:
-        print(f"recens: {exc}", file=sys.stderr)
+        print(f"recens: {redaction.redact_text(str(exc))}", file=sys.stderr)
+        return 1
+    log = eventlog.configure(
+        paths,
+        _command_name(args),
+        raw_argv,
+        app=getattr(args, "slug", None),
+    )
+    try:
+        rc = int(args.func(args) or 0)
+        log.finish("ok", rc)
+        progress.clear()
+        return rc
+    except RecensError as exc:
+        detail = redaction.redact_text(str(exc))
+        p = progress.current()
+        if p is not None and not p.finished:
+            p.fail(_recovery_hint(args))
+        eventlog.emit("error", level="error", status="failed", message=detail)
+        print(f"recens: {detail}", file=sys.stderr)
+        log.finish("error", 1, detail)
+        progress.clear()
         return 1
     except KeyboardInterrupt:
+        p = progress.current()
+        if p is not None and not p.finished:
+            p.fail("Rerun the command when ready")
+        eventlog.emit("error", level="error", status="interrupted", message="interrupted")
         print("recens: interrupted", file=sys.stderr)
+        log.finish("interrupted", 130, "interrupted")
+        progress.clear()
         return 130

@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, Iterator, Optional
 
 from .config import Paths
+from .redaction import register_secret_tree
 from .util import RecensError, ensure_dir, read_json, write_json_atomic
 
 
@@ -111,11 +112,13 @@ def load_secrets(paths: Paths, *, required: bool = True) -> Optional[Dict[str, A
         raise RecensError(
             f"unsupported secrets schema {data.get('schema')!r} in {paths.secrets_file}"
         )
+    register_secret_tree(data)
     return data
 
 
 def save_secrets(paths: Paths, secrets: Dict[str, Any]) -> None:
     secrets["schema"] = SECRETS_SCHEMA
+    register_secret_tree(secrets)
     write_json_atomic(paths.secrets_file, secrets, mode=0o600)
 
 

@@ -241,8 +241,9 @@ Working command set:
 - `up`: ensure the core devbox, PostgreSQL, and registered application
   configuration are running.
 - `status`: show applications, current iteration, LAN URLs, health, and disk use.
-- `doctor`: read-only checks for Podman, networking, firewall, DB,
-  mounts, and ownership.
+- `doctor`: read-only checks for Podman, networking, firewall, DB, mounts,
+  ownership, provider-key presence (names only), and project leak scans.
+- `history`: show recent redacted harness event-log records.
 - `app add/remove`: register or remove an application.
 - `build`: build an application runtime image as a new iteration.
 - `deploy` / `test`: replace the active testbox with an iteration, apply the
@@ -405,3 +406,15 @@ Required cases:
   ingress.
 - HTTP is the development protocol; HTTPS remains a separate requirement.
 - Production App Store hostname/path routing model is deliberately deferred.
+- User-facing progress is a plain numbered 3-line block (`Done`, `Now`, `Next`)
+  on stderr; full CLI/action/subprocess detail goes to the rotated JSONL event
+  log in state (`recens history`). Containers do not auto-start after reboot;
+  `up` resumes stored installation state and data.
+- Provider keys are host-environment only for OpenRouter, Moonshot, and Gemini,
+  forwarded by variable name only into a `recens work` session, never persisted
+  or passed to builds/testboxes. Leak guards scan build contexts/descriptors and
+  refuse key material; `work`/`doctor` scan project files by path. Opencode uses
+  the provider default model and loads baked global harness rules in every
+  project. The rules require explicit confirmation before commits, meaningful
+  commit messages, never pushing, and reporting leaks/failed migrations instead
+  of bypassing safeguards.
